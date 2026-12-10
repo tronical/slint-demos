@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: MIT
+
+# Publishes the web build of every demo to GitHub Pages, each under the name of its directory.
+# A demo is a directory with a `Cargo.toml` and an `index.html`.
+# A demo is built again only when a file in its directory changes: until then, its build comes from the cache.
+
+name: Publish the demos
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "LICENSE"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  demos:
+    runs-on: ubuntu-latest
+    outputs:
+      directories: ${{ steps.find.outputs.directories }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: find
+        run: |
+          directories=$(for page in */index.html; do
+            if [ -f "${page%/*}/Cargo.toml" ]; then echo "${page%/*}"; fi
+          done | jq --raw-input . | jq --slurp --compact-output .)
+          echo "directories=$directories" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: demos
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        demo: ${{ fromJSON(needs.demos.outputs.directories) }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: site
+        uses: actions/cache@v6
+        with:
+          path: _site/${{ matrix.demo }}
+          key: site-${{ matrix.demo }}-${{ hashFiles(format('{0}/**', matrix.demo), format('!{0}/**/*.md', matrix.demo), 'scripts/build-wasm.sh') }}
+      - if: steps.site.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - if: steps.site.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.demo }}
+      - if: steps.site.outputs.cache-hit != 'true'
+        name: Install wasm-pack
+        run: curl https://wasm-bindgen.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - if: steps.site.outputs.cache-hit != 'true'
+        name: Build
+        run: scripts/build-wasm.sh "${{ matrix.demo }}" "_site/${{ matrix.demo }}"
+      # The artifact holds the demo's directory, so that the artifacts of all the demos merge into one site.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: site-${{ matrix.demo }}
+          path: _site
+          retention-days: 1
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: site-*
+          path: _site
+          merge-multiple: true
+      - name: List the demos on the front page
+        run: |
+          {
+            echo '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+            echo '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            echo '<title>Slint Demos</title></head><body><h1>Slint Demos</h1><ul>'
+            for page in _site/*/index.html; do
+              demo=${page#_site/}
+              demo=${demo%/index.html}
+              title=$(sed -n 's:.*<title>\(.*\)</title>.*:\1:p' "$page" | head -n 1)
+              echo "<li><a href=\"$demo/\">${title:-$demo}</a></li>"
+            done
+            echo '</ul></body></html>'
+          } > _site/index.html
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v5

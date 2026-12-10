@@ -1,0 +1,5 @@
+# Copyright © SixtyFPS GmbH <info@slint.dev>
+# SPDX-License-Identifier: MIT
+
+edition = "2024"
+use_small_heuristics = "Max"

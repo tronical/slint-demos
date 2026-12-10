@@ -8,7 +8,7 @@ authors = ["Slint Developers <info@slint.dev>"]
 edition = "2024"
 publish = false
 license = "MIT"
-description = "Slint Flight Tracker Demo, rendered with wgpu"
+description = "Follow a flight across a globe of the earth, like on the moving map of an airplane's entertainment system."
 
 [[bin]]
 name = "flight-tracker"

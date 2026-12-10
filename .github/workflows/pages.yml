@@ -3,6 +3,7 @@
 # Publishes the web build of every demo to GitHub Pages, each under the name of its directory.
 # A demo is a directory with a `Cargo.toml` and an `index.html`.
 # A demo is built again only when a file in its directory changes: until then, its build comes from the cache.
+# The front page shows a card for each demo, see `scripts/front-page.py`.
 
 name: Publish the demos
 
@@ -46,7 +47,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: _site/${{ matrix.demo }}
-          key: site-${{ matrix.demo }}-${{ hashFiles(format('{0}/**', matrix.demo), format('!{0}/**/*.md', matrix.demo), 'scripts/build-wasm.sh') }}
+          key: site-${{ matrix.demo }}-${{ hashFiles(format('{0}/**', matrix.demo), format('!{0}/**/*.md', matrix.demo), format('!{0}/thumbnail.*', matrix.demo), 'scripts/build-wasm.sh') }}
       - if: steps.site.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -74,25 +75,14 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           pattern: site-*
           path: _site
           merge-multiple: true
-      - name: List the demos on the front page
-        run: |
-          {
-            echo '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
-            echo '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            echo '<title>Slint Demos</title></head><body><h1>Slint Demos</h1><ul>'
-            for page in _site/*/index.html; do
-              demo=${page#_site/}
-              demo=${demo%/index.html}
-              title=$(sed -n 's:.*<title>\(.*\)</title>.*:\1:p' "$page" | head -n 1)
-              echo "<li><a href=\"$demo/\">${title:-$demo}</a></li>"
-            done
-            echo '</ul></body></html>'
-          } > _site/index.html
+      - name: Write the front page
+        run: python3 scripts/front-page.py _site
       - uses: actions/upload-pages-artifact@v5
         with:
           path: _site

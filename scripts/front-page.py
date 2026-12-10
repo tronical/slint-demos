@@ -50,11 +50,21 @@ a { color: var(--accent); }
 }
 .demos a { display: block; color: inherit; text-decoration: none; border-radius: 8px; }
 .demos a:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.demos .picture { display: block; position: relative; }
 .demos img, .demos .blank {
     display: block; width: 100%; height: auto; aspect-ratio: 16 / 10; object-fit: cover; object-position: top;
     border-radius: 8px; border: 1px solid var(--line); background: var(--line);
 }
 .demos a:hover img, .demos a:hover .blank { border-color: var(--accent); }
+/* The button on the picture, which says that the card opens the demo. */
+.demos .run {
+    position: absolute; left: 12px; bottom: 12px; display: flex; align-items: center; gap: 8px;
+    padding: 7px 14px 7px 12px; border-radius: 6px;
+    background: #2379f4; color: #ffffff; font-size: 14px; font-weight: 600; line-height: 1.2;
+    box-shadow: 0 1px 4px #00000066;
+}
+.demos .run svg { width: 10px; height: 12px; fill: currentColor; }
+.demos a:hover .run { background: #3d8bff; }
 .demos h2 { margin: 12px 0 0; font-size: 18px; line-height: 1.3; }
 .demos a:hover h2 { text-decoration: underline; }
 .demos p { margin: 4px 0 0; color: var(--muted); font-size: 15px; }
@@ -68,14 +78,18 @@ def card(site: pathlib.Path, demo: str) -> str:
     name = html.unescape(title.group(1)).strip() if title else demo
     with open(pathlib.Path(demo) / "Cargo.toml", "rb") as manifest:
         description = tomllib.load(manifest).get("package", {}).get("description", "")
-    picture = '<div class="blank"></div>'
+    picture = '<span class="blank"></span>'
     for thumbnail in sorted(pathlib.Path(demo).glob("thumbnail.*")):
         if thumbnail.suffix in (".jpg", ".png", ".webp"):
             shutil.copy(thumbnail, site / demo / thumbnail.name)
             picture = f'<img src="{html.escape(demo)}/{thumbnail.name}" alt="" loading="lazy">'
             break
     text = f"<p>{html.escape(description)}</p>" if description else ""
-    return f'<li><a href="{html.escape(demo)}/">{picture}<h2>{html.escape(name)}</h2>{text}</a></li>'
+    run = '<span class="run"><svg viewBox="0 0 10 12" aria-hidden="true"><path d="M0 0l10 6-10 6z"/></svg>Run demo</span>'
+    return (
+        f'<li><a href="{html.escape(demo)}/"><span class="picture">{picture}{run}</span>'
+        f"<h2>{html.escape(name)}</h2>{text}</a></li>"
+    )
 
 
 def main() -> None:

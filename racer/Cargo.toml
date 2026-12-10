@@ -25,14 +25,16 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 glam = "0.32"
 web-time = "1"
 
+# Slint from its repository: the demo renders with wgpu 31, which Slint 1.19 doesn't support yet.
+# The revision is the last one on master before Slint's update to winit 0.31, with which the web build doesn't start.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-slint = { version = "1.19", features = ["renderer-skia", "unstable-wgpu-30"] }
+slint = { git = "https://github.com/slint-ui/slint", rev = "f0e4b10f56b105d54aa329668e22acf4852aca94", features = ["renderer-skia", "unstable-wgpu-31"] }
 pollster = "0.4"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg-wgpu", "unstable-wgpu-30"] }
+slint = { git = "https://github.com/slint-ui/slint", rev = "f0e4b10f56b105d54aa329668e22acf4852aca94", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg-wgpu", "unstable-wgpu-31"] }
 wasm-bindgen = { version = "0.2" }
 console_error_panic_hook = "0.1.5"
 
 [build-dependencies]
-slint-build = "1.19"
+slint-build = { git = "https://github.com/slint-ui/slint", rev = "f0e4b10f56b105d54aa329668e22acf4852aca94" }

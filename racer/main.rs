@@ -6,7 +6,7 @@ use std::f32::consts::{PI, TAU};
 use std::rc::Rc;
 
 use glam::{Quat, Vec2, Vec3, Vec3Swizzles};
-use slint::wgpu_30::{WGPUConfiguration, WGPUSettings, wgpu};
+use slint::wgpu_31::{WGPUConfiguration, WGPUSettings, wgpu};
 
 use adaptive::Adaptive;
 use cars::{Car, Controls, Style};
@@ -577,6 +577,7 @@ impl Frames {
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                             | wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[FRAME_VIEW_FORMAT],
+                        texture_binding_view_dimension: None,
                     })
                 })
                 .collect();
@@ -608,7 +609,7 @@ fn starting_quality() -> Quality {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     // The scene renders on Slint's device, so Slint can draw the rendered frames directly.
     slint::BackendSelector::new()
-        .require_wgpu_30(WGPUConfiguration::Automatic(WGPUSettings::default()))
+        .require_wgpu_31(WGPUConfiguration::Automatic(WGPUSettings::default()))
         .select()?;
 
     let app_window = AppWindow::new()?;
@@ -690,7 +691,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     app_window.window().set_rendering_notifier(move |rendering_state, graphics_api| {
         let Some(app) = app_weak.upgrade() else { return };
         if let slint::RenderingState::RenderingSetup = rendering_state {
-            let slint::GraphicsAPI::WGPU30 { device, queue, .. } = graphics_api else {
+            let slint::GraphicsAPI::WGPU31 { device, queue, .. } = graphics_api else {
                 return;
             };
             let info = device.adapter_info();

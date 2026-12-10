@@ -13,7 +13,7 @@ use std::f32::consts::PI;
 use std::rc::Rc;
 
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
-use slint::wgpu_30::wgpu;
+use slint::wgpu_31::wgpu;
 use wgpu::util::DeviceExt;
 
 use crate::Quality;
@@ -450,6 +450,7 @@ impl Shadow {
                 format,
                 usage: SHADOW_USAGE,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         let globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -587,6 +588,7 @@ impl Bloom {
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                             | wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     })
                     .create_view(&Default::default())
             };
@@ -721,6 +723,7 @@ fn depth_format(
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             pollster::block_on(scope.pop()).is_none()
         })
@@ -1163,6 +1166,7 @@ impl Renderer {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let bind_groups = texture_bind_groups(
             &self.device,
@@ -1539,6 +1543,7 @@ impl Renderer {
                     format: self.depth_format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 self.depth = Some(depth.clone());
                 depth
@@ -1567,6 +1572,7 @@ impl Renderer {
                     format: scene_format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 self.multisampled = Some(texture.clone());
                 texture
@@ -1704,6 +1710,7 @@ fn upload_texture(
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         },
         wgpu::util::TextureDataOrder::LayerMajor,
         &data.levels.concat(),

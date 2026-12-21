@@ -3,12 +3,13 @@
 
 // cSpell: ignore equirectangular multisampled
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use slint::wgpu_31::wgpu;
 use wgpu::util::DeviceExt;
 
+use crate::bloom::{self, Bloom};
 use crate::compress;
 use crate::map;
 use crate::patches;
@@ -37,6 +38,9 @@ pub struct Frame {
     /// Filters the imagery anisotropically, which keeps it sharp towards the horizon,
     /// and takes some GPUs a few milliseconds of a frame.
     pub anisotropic: bool,
+    /// Renders in high dynamic range, with bloom, the colors of dawn, and the aurora,
+    /// where `Renderer::supports_hdr()`.
+    pub hdr: bool,
     /// The flight's route, drawn over the globe in this order.
     pub route: Vec<RouteSegment>,
 }
@@ -67,6 +71,11 @@ const GLOW_VERTICES: u32 = 6 * 128 * 7;
 const GLARE_VERTICES: u32 = 6 * 32 * 32;
 const LIMB_VERTICES: u32 = 6 * 128 * 2;
 const GLINT_VERTICES: u32 = 6 * 24 * 8;
+/// The vertices of a curtain of `vs_aurora`, how many curtains there are, and the parts of
+/// `vs_flare`.
+const AURORA_VERTICES: u32 = 6 * 360;
+const AURORA_CURTAINS: u32 = 6;
+const FLARE_PARTS: u32 = 6;
 
 /// The grids of `vs_patch` in `globe.wgsl`, one for each of `patches::SEGMENTS`, as their
 /// vertices and the indices of their triangles, and where each grid's are.
@@ -264,31 +273,43 @@ fn bind_group(
     })
 }
 
+/// What draws the parts of the globe into a target of one format.
+struct Pipelines {
+    border: wgpu::RenderPipeline,
+    /// For each `patches::Kind`, under a clear sky and under clouds.
+    patches: [[wgpu::RenderPipeline; 5]; 2],
+    route: wgpu::RenderPipeline,
+    stars: wgpu::RenderPipeline,
+    glare: wgpu::RenderPipeline,
+    glint: wgpu::RenderPipeline,
+    /// The color and the alpha of the globe's smooth outline.
+    limb: [wgpu::RenderPipeline; 2],
+    glow: wgpu::RenderPipeline,
+    sun: wgpu::RenderPipeline,
+    /// Only in high dynamic range.
+    aurora: Option<wgpu::RenderPipeline>,
+    flare: Option<wgpu::RenderPipeline>,
+}
+
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     globals: wgpu::Buffer,
     /// Without and with anisotropic filtering.
     bind_groups: [wgpu::BindGroup; 2],
-    border_pipeline: wgpu::RenderPipeline,
+    /// For the target's format, and for `bloom::FORMAT`, made when they're first needed.
+    pipelines: [OnceCell<Pipelines>; 2],
+    format: wgpu::TextureFormat,
+    pipeline_layout: wgpu::PipelineLayout,
+    bloom: Option<Bloom>,
     border_segments: wgpu::Buffer,
     border_segment_count: u32,
-    /// For each `patches::Kind`, under a clear sky and under clouds.
-    patch_pipelines: [[wgpu::RenderPipeline; 5]; 2],
-    route_pipeline: wgpu::RenderPipeline,
     route_segments: wgpu::Buffer,
-    star_pipeline: wgpu::RenderPipeline,
     stars: wgpu::Buffer,
-    glare_pipeline: wgpu::RenderPipeline,
-    glint_pipeline: wgpu::RenderPipeline,
-    /// The color and the alpha of the globe's smooth outline.
-    limb_pipelines: [wgpu::RenderPipeline; 2],
     patch_vertices: wgpu::Buffer,
     patch_indices: wgpu::Buffer,
     patch_ranges: [(i32, std::ops::Range<u32>); patches::SEGMENTS.len()],
     patch_instances: wgpu::Buffer,
-    glow_pipeline: wgpu::RenderPipeline,
-    sun_pipeline: wgpu::RenderPipeline,
     /// Whether the shader encodes sRGB, because the target's format doesn't.
     encode_srgb: bool,
     layout: wgpu::BindGroupLayout,
@@ -351,6 +372,180 @@ pub fn draws_tiles(device: &wgpu::Device) -> bool {
 }
 
 const GLOBAL_FLOATS: usize = 32;
+
+impl Pipelines {
+    fn new(
+        device: &wgpu::Device,
+        pipeline_layout: &wgpu::PipelineLayout,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let hdr = format == bloom::FORMAT;
+        let module = device.create_shader_module(wgpu::include_wgsl!("globe.wgsl"));
+        let pipeline_with = |label,
+                             [vertex, fragment]: [&str; 2],
+                             buffers: &[_],
+                             blend,
+                             primitive: wgpu::PrimitiveState,
+                             write_mask| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(vertex),
+                    compilation_options: Default::default(),
+                    buffers,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fragment),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask })],
+                }),
+                primitive,
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = |label, entries, buffers: &[_], blend| {
+            pipeline_with(
+                label,
+                entries,
+                buffers,
+                blend,
+                Default::default(),
+                wgpu::ColorWrites::ALL,
+            )
+        };
+        let segment = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<[[f32; 3]; 2]>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+        };
+        let grid = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<[f32; 2]>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+        };
+        // The glow and the sun add their light, and the frame is opaque where either is.
+        let add = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+        };
+        let over = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let patch_buffers = [
+            Some(grid),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<patches::Patch>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4],
+            }),
+        ];
+        // The far side of the globe is culled: seen from outside, the triangles go clockwise.
+        let outside = wgpu::PrimitiveState {
+            front_face: wgpu::FrontFace::Cw,
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        };
+        let patches = [
+            ["fs_patch_map", "fs_patch_tile", "fs_patch_night"],
+            ["fs_patch_map_clouds", "fs_patch_tile_clouds", "fs_patch_night_clouds"],
+        ]
+        .map(|[map, tile, night]| {
+            // In the order of `patches::Kind`.
+            [(map, None), (tile, None), (night, None), (tile, Some(over)), (night, Some(over))].map(
+                |(fragment, blend)| {
+                    let entries = ["vs_patch", fragment];
+                    let all = wgpu::ColorWrites::ALL;
+                    pipeline_with("globe patch", entries, &patch_buffers, blend, outside, all)
+                },
+            )
+        });
+        let route = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<RouteSegment>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
+        };
+        let star = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<[f32; 6]>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+        };
+        // The ground fades into the glow's color by the alpha that the color pipeline writes,
+        // and the frame's alpha fades by the one that the alpha pipeline writes.
+        let fade = |color, alpha| wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: color,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: alpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let limb = [
+            pipeline_with(
+                "globe limb",
+                ["vs_limb", "fs_limb_color"],
+                &[],
+                Some(fade(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::Zero)),
+                Default::default(),
+                wgpu::ColorWrites::COLOR,
+            ),
+            pipeline_with(
+                "globe limb",
+                ["vs_limb", "fs_limb_alpha"],
+                &[],
+                Some(fade(wgpu::BlendFactor::Zero, wgpu::BlendFactor::Zero)),
+                Default::default(),
+                wgpu::ColorWrites::ALPHA,
+            ),
+        ];
+        let glow = if hdr { ["vs_glow", "fs_glow_hdr"] } else { ["vs_glow", "fs_glow"] };
+        let hdr_only = |label, entries| hdr.then(|| pipeline(label, entries, &[], Some(add)));
+        Self {
+            border: pipeline(
+                "globe borders",
+                ["vs_border", "fs_border"],
+                &[Some(segment)],
+                Some(over),
+            ),
+            patches,
+            route: pipeline("globe route", ["vs_route", "fs_route"], &[Some(route)], Some(over)),
+            stars: pipeline("globe stars", ["vs_star", "fs_star"], &[Some(star)], Some(add)),
+            glare: pipeline("globe glare", ["vs_glare", "fs_glare"], &[], Some(add)),
+            glint: pipeline("globe glint", ["vs_glint", "fs_glint"], &[], Some(add)),
+            limb,
+            glow: pipeline("globe glow", glow, &[], Some(add)),
+            sun: pipeline("globe sun", ["vs_sun", "fs_sun"], &[], Some(add)),
+            aurora: hdr_only("globe aurora", ["vs_aurora", "fs_aurora"]),
+            flare: hdr_only("globe flare", ["vs_flare", "fs_flare"]),
+        }
+    }
+}
 
 impl Renderer {
     pub fn new(
@@ -521,86 +716,12 @@ impl Renderer {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let module = device.create_shader_module(wgpu::include_wgsl!("globe.wgsl"));
-        let pipeline_with = |label,
-                             [vertex, fragment]: [&str; 2],
-                             buffers: &[_],
-                             blend,
-                             primitive: wgpu::PrimitiveState,
-                             write_mask| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some(vertex),
-                    compilation_options: Default::default(),
-                    buffers,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(fragment),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask })],
-                }),
-                primitive,
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let pipeline = |label, entries, buffers: &[_], blend| {
-            pipeline_with(
-                label,
-                entries,
-                buffers,
-                blend,
-                Default::default(),
-                wgpu::ColorWrites::ALL,
-            )
-        };
         let segments = map::border_segments();
         let border_segments = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globe borders"),
             contents: bytemuck::cast_slice(&segments),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let segment = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<[[f32; 3]; 2]>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
-        };
-        let grid = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<[f32; 2]>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x2],
-        };
-        // The glow and the sun add their light, and the frame is opaque where either is.
-        let add = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Max,
-            },
-        };
-        let over = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
         let (patch_vertices, patch_indices, patch_ranges) = patch_meshes();
         let patch_vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globe patch"),
@@ -618,124 +739,34 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let patch_buffers = [
-            Some(grid.clone()),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<patches::Patch>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4],
-            }),
-        ];
-        // The far side of the globe is culled: seen from outside, the triangles go clockwise.
-        let outside = wgpu::PrimitiveState {
-            front_face: wgpu::FrontFace::Cw,
-            cull_mode: Some(wgpu::Face::Back),
-            ..Default::default()
-        };
-        let patch_pipelines = [
-            ["fs_patch_map", "fs_patch_tile", "fs_patch_night"],
-            ["fs_patch_map_clouds", "fs_patch_tile_clouds", "fs_patch_night_clouds"],
-        ]
-        .map(|[map, tile, night]| {
-            // In the order of `patches::Kind`.
-            [(map, None), (tile, None), (night, None), (tile, Some(over)), (night, Some(over))].map(
-                |(fragment, blend)| {
-                    let entries = ["vs_patch", fragment];
-                    let all = wgpu::ColorWrites::ALL;
-                    pipeline_with("globe patch", entries, &patch_buffers, blend, outside, all)
-                },
-            )
-        });
         let route_segments = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globe route"),
             size: (MAX_ROUTE_SEGMENTS * std::mem::size_of::<RouteSegment>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let route = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<RouteSegment>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
-        };
         let stars = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globe stars"),
             contents: bytemuck::cast_slice(&patches::stars(STARS as usize)),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let star = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<[f32; 6]>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
-        };
-        // The ground fades into the glow's color by the alpha that the color pipeline writes,
-        // and the frame's alpha fades by the one that the alpha pipeline writes.
-        let fade = |color, alpha| wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: color,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: alpha,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-        let limb_pipelines = [
-            pipeline_with(
-                "globe limb",
-                ["vs_limb", "fs_limb_color"],
-                &[],
-                Some(fade(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::Zero)),
-                Default::default(),
-                wgpu::ColorWrites::COLOR,
-            ),
-            pipeline_with(
-                "globe limb",
-                ["vs_limb", "fs_limb_alpha"],
-                &[],
-                Some(fade(wgpu::BlendFactor::Zero, wgpu::BlendFactor::Zero)),
-                Default::default(),
-                wgpu::ColorWrites::ALPHA,
-            ),
-        ];
         Self {
             device: device.clone(),
             queue: queue.clone(),
             globals,
             bind_groups,
-            patch_pipelines,
-            route_pipeline: pipeline(
-                "globe route",
-                ["vs_route", "fs_route"],
-                &[Some(route)],
-                Some(over),
-            ),
+            pipelines: Default::default(),
+            format,
+            pipeline_layout,
+            bloom: None,
             route_segments,
-            star_pipeline: pipeline(
-                "globe stars",
-                ["vs_star", "fs_star"],
-                &[Some(star)],
-                Some(add),
-            ),
             stars,
-            glare_pipeline: pipeline("globe glare", ["vs_glare", "fs_glare"], &[], Some(add)),
-            glint_pipeline: pipeline("globe glint", ["vs_glint", "fs_glint"], &[], Some(add)),
-            limb_pipelines,
             patch_vertices,
             patch_indices,
             patch_ranges,
             patch_instances,
-            border_pipeline: pipeline(
-                "globe borders",
-                ["vs_border", "fs_border"],
-                &[Some(segment)],
-                Some(over),
-            ),
             border_segments,
             border_segment_count: segments.len() as u32,
-            glow_pipeline: pipeline("globe glow", ["vs_glow", "fs_glow"], &[], Some(add)),
-            sun_pipeline: pipeline("globe sun", ["vs_sun", "fs_sun"], &[], Some(add)),
             encode_srgb: !format.has_srgb_suffix(),
             layout,
             samplers,
@@ -875,7 +906,7 @@ impl Renderer {
 
     /// Draws the globe of `frame` as the patches of `patches.rs`, with its smooth outline and
     /// the sun's glint on the water.
-    fn draw_patches(&self, pass: &mut wgpu::RenderPass, frame: &Frame) {
+    fn draw_patches(&self, pass: &mut wgpu::RenderPass, frame: &Frame, draw: &Pipelines) {
         let sun = (frame.night > 0.0).then_some(frame.sun);
         let patches = patches::patches(frame.eye, sun, &frame.windows);
         let mut instances: Vec<patches::Patch> =
@@ -886,7 +917,7 @@ impl Renderer {
         pass.set_vertex_buffer(1, self.patch_instances.slice(..));
         pass.set_index_buffer(self.patch_indices.slice(..), wgpu::IndexFormat::Uint16);
         let mut first = 0;
-        let pipelines = &self.patch_pipelines[(frame.clouds > 0.0) as usize];
+        let pipelines = &draw.patches[(frame.clouds > 0.0) as usize];
         for (pipeline, group) in pipelines.iter().zip(&patches.0) {
             if group.iter().all(Vec::is_empty) {
                 continue;
@@ -903,20 +934,31 @@ impl Renderer {
         let route = &frame.route[..frame.route.len().min(MAX_ROUTE_SEGMENTS)];
         if !route.is_empty() {
             self.queue.write_buffer(&self.route_segments, 0, bytemuck::cast_slice(route));
-            pass.set_pipeline(&self.route_pipeline);
+            pass.set_pipeline(&draw.route);
             pass.set_vertex_buffer(0, self.route_segments.slice(..));
             pass.draw(0..6, 0..route.len() as u32);
         }
-        for pipeline in &self.limb_pipelines {
+        for pipeline in &draw.limb {
             pass.set_pipeline(pipeline);
             pass.draw(0..LIMB_VERTICES, 0..1);
         }
-        pass.set_pipeline(&self.glint_pipeline);
+        pass.set_pipeline(&draw.glint);
         pass.draw(0..GLINT_VERTICES, 0..1);
     }
 
     /// Renders `frame` into the top left of `target`, as large as `frame.viewport`.
-    pub fn render(&self, frame: &Frame, target: &wgpu::TextureView) {
+    /// `largest` is the size of `target`.
+    pub fn render(&mut self, frame: &Frame, target: &wgpu::TextureView, largest: Vec2) {
+        let hdr = frame.hdr && self.supports_hdr();
+        if !hdr {
+            self.bloom = None;
+        } else if self.bloom.as_ref().is_none_or(|bloom| !bloom.fits(largest)) {
+            self.bloom = Some(Bloom::new(&self.device, self.format, &self.globals, largest));
+        }
+        let draw = self.pipelines[hdr as usize].get_or_init(|| {
+            let format = if hdr { bloom::FORMAT } else { self.format };
+            Pipelines::new(&self.device, &self.pipeline_layout, format)
+        });
         let options = Vec4::new(frame.space, frame.border_width, frame.time, frame.borders);
         let mut globals = [0.0f32; GLOBAL_FLOATS];
         globals[..16].copy_from_slice(&frame.view_projection.to_cols_array());
@@ -924,7 +966,7 @@ impl Renderer {
         globals[20..24].copy_from_slice(&frame.sun.extend(frame.night).to_array());
         globals[24..28].copy_from_slice(&options.to_array());
         globals[28..30].copy_from_slice(&frame.viewport.to_array());
-        globals[30] = self.encode_srgb as u8 as f32;
+        globals[30] = if hdr { 2.0 } else { self.encode_srgb as u8 as f32 };
         globals[31] = frame.clouds;
         self.queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&globals));
 
@@ -935,7 +977,7 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("globe"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+                    view: self.bloom.as_ref().map_or(target, Bloom::scene),
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -952,28 +994,45 @@ impl Renderer {
             pass.set_viewport(0.0, 0.0, frame.viewport.x, frame.viewport.y, 0.0, 1.0);
             pass.set_bind_group(0, &self.bind_groups[frame.anisotropic as usize], &[]);
             if frame.space > 0.0 {
-                pass.set_pipeline(&self.star_pipeline);
+                pass.set_pipeline(&draw.stars);
                 pass.set_vertex_buffer(0, self.stars.slice(..));
                 pass.draw(0..3, 0..STARS);
                 // The globe covers the sun where it's in front of it.
-                pass.set_pipeline(&self.sun_pipeline);
+                pass.set_pipeline(&draw.sun);
                 pass.draw(0..6, 0..1);
             }
             // The patches cover the glow where it reaches under the globe's outline.
-            pass.set_pipeline(&self.glow_pipeline);
+            pass.set_pipeline(&draw.glow);
             pass.draw(0..GLOW_VERTICES, 0..1);
-            self.draw_patches(&mut pass, frame);
+            self.draw_patches(&mut pass, frame, draw);
+            if let Some(aurora) = draw.aurora.as_ref().filter(|_| frame.night > 0.0) {
+                pass.set_pipeline(aurora);
+                pass.draw(0..AURORA_VERTICES, 0..AURORA_CURTAINS);
+            }
             // The glare spills over everything in front of the sun.
             if frame.space > 0.0 {
-                pass.set_pipeline(&self.glare_pipeline);
+                pass.set_pipeline(&draw.glare);
                 pass.draw(0..GLARE_VERTICES, 0..1);
+                if let Some(flare) = &draw.flare {
+                    pass.set_pipeline(flare);
+                    pass.draw(0..6, 0..FLARE_PARTS);
+                }
             }
             if frame.borders > 0.0 {
-                pass.set_pipeline(&self.border_pipeline);
+                pass.set_pipeline(&draw.border);
                 pass.set_vertex_buffer(0, self.border_segments.slice(..));
                 pass.draw(0..6, 0..self.border_segment_count);
             }
         }
+        if let Some(bloom) = &self.bloom {
+            bloom.draw(&mut encoder, target, frame.viewport);
+        }
         self.queue.submit([encoder.finish()]);
+    }
+
+    /// Whether the device renders into `bloom::FORMAT`.
+    /// OpenGL and WebGL only do with an extension.
+    fn supports_hdr(&self) -> bool {
+        !self.encode_srgb
     }
 }

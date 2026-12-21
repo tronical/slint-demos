@@ -18,7 +18,7 @@ struct Globals {
     // stars, w: how strongly the borders show.
     options: vec4<f32>,
     // xy: the size of the frame in pixels, z: 1 where the shader encodes the output as sRGB,
-    // because the target can't, w: how strongly the clouds show.
+    // because the target can't, 2 where the target holds a high dynamic range, w: how strongly the clouds show.
     viewport: vec4<f32>,
 }
 
@@ -33,6 +33,10 @@ struct Globals {
 
 const PI: f32 = 3.14159265;
 const TAU: f32 = 6.2831853;
+
+fn hdr() -> bool {
+    return globals.viewport.z == 2.0;
+}
 
 // How much of the sun shows: none behind the globe, and none without space around the globe.
 // It's in view where the line from the camera towards it passes the globe.
@@ -52,6 +56,30 @@ fn glow_thinness(eye_distance: f32) -> f32 {
     return mix(55.0, 450.0, smoothstep(0.4, 0.03, eye_distance - 1.0));
 }
 
+// The atmosphere in high dynamic range, along the ray that passes the globe's center at
+// `miss_distance`, where the sun is at the sine `limb_sun` over the horizon.
+// By day it's blue. Around the line between day and night, the sunlight comes through ever more
+// air towards the ground, which leaves it orange and then red there, under a thin blue line.
+fn atmosphere_hdr(origin: vec3<f32>, direction: vec3<f32>, miss_distance: f32, limb_sun: f32) -> vec3<f32> {
+    let night = globals.sun.w;
+    // In units of the height over which the glow fades.
+    let height = max(miss_distance - 1.0, 0.0) * glow_thinness(length(origin));
+    let day = mix(1.0, smoothstep(-0.05, 0.4, limb_sun), night);
+    let dusk = exp(-30.0 * limb_sun * limb_sun) * night;
+    let towards_sun = max(dot(direction, globals.sun.xyz), 0.0);
+    let along = 0.12 + 0.35 * pow(towards_sun, 4.0) + 1.6 * pow(towards_sun, 40.0);
+    let red = vec3<f32>(1.0, 0.13, 0.02) * exp(-height * 1.5);
+    let orange = vec3<f32>(1.0, 0.40, 0.07) * exp(-pow((height - 0.9) / 0.75, 2.0)) * 0.8;
+    let pale = vec3<f32>(0.75, 0.62, 0.42) * exp(-pow((height - 1.9) / 0.7, 2.0)) * 0.3;
+    let blue = vec3<f32>(0.05, 0.24, 1.0) * exp(-pow((height - 2.8) / 1.05, 2.0)) * 0.6;
+    let layers = (red + orange + pale + blue) * dusk * along * 2.2;
+    let air = vec3<f32>(0.32, 0.6, 1.0) * day * exp(-height) * 0.95;
+    // The upper air glows faintly green all night, a line that only shows from close by.
+    let close = smoothstep(60.0, 300.0, glow_thinness(length(origin)));
+    let airglow = vec3<f32>(0.10, 0.30, 0.16) * exp(-pow((height - 3.6) / 0.5, 2.0)) * 0.10 * night * (1.0 - day) * close;
+    return layers + air * (1.0 - dusk * 0.6) + airglow;
+}
+
 // The atmosphere's glow along the ray from `origin` in `direction`, which comes closest to the
 // globe's center at `closest`. The sun lights it, reddish where the sun rises or sets.
 fn atmosphere(origin: vec3<f32>, direction: vec3<f32>, closest: vec3<f32>) -> vec3<f32> {
@@ -61,6 +89,9 @@ fn atmosphere(origin: vec3<f32>, direction: vec3<f32>, closest: vec3<f32>) -> ve
     let limb_sun = dot(closest / miss_distance, sun);
     let limb_light = mix(1.0, smoothstep(-0.2, 0.4, limb_sun), sun_strength);
     let limb_dusk = exp(-100.0 * limb_sun * limb_sun) * sun_strength;
+    if hdr() {
+        return atmosphere_hdr(origin, direction, miss_distance, limb_sun);
+    }
     let halo = exp(-max(miss_distance - 1.0, 0.0) * glow_thinness(length(origin)));
     let halo_color = vec3<f32>(0.4, 0.65, 1.0);
     // Looking towards the sun, the thin air at the edge lights up with the light it scatters
@@ -71,7 +102,7 @@ fn atmosphere(origin: vec3<f32>, direction: vec3<f32>, closest: vec3<f32>) -> ve
 }
 
 fn output(color: vec3<f32>) -> vec3<f32> {
-    if globals.viewport.z == 0.0 {
+    if globals.viewport.z != 1.0 {
         return color;
     }
     let linear = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -153,6 +184,8 @@ struct GlowOutput {
     // The glow with straight alpha.
     @location(0) color: vec3<f32>,
     @location(1) alpha: f32,
+    // xyz: the point on the glow, w: how much of the glow shows.
+    @location(2) point: vec4<f32>,
 }
 
 const GLOW_SEGMENTS: u32 = 128u;
@@ -161,6 +194,26 @@ const GLOW_RINGS: u32 = 6u;
 @fragment
 fn fs_glow(in: GlowOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(output(in.color * 1.0), in.alpha * 1.0);
+}
+
+// The colors change too much over the glow's height to compute them per vertex.
+@fragment
+fn fs_glow_hdr(in: GlowOutput) -> @location(0) vec4<f32> {
+    let point = in.point * 1.0;
+    let eye = globals.eye.xyz;
+    let direction = normalize(point.xyz - eye);
+    let closest = eye - direction * dot(eye, direction);
+    let glow = atmosphere(eye, direction, closest) * point.w;
+    let alpha = mix(clamp(max(glow.r, max(glow.g, glow.b)), 0.0, 1.0), 1.0, globals.options.x);
+    return vec4<f32>(glow / max(alpha, 1e-4), alpha);
+}
+
+// The sun's color in high dynamic range, orange while its light grazes the globe.
+fn sun_color() -> vec3<f32> {
+    let eye = globals.eye.xyz;
+    let sun = globals.sun.xyz;
+    let height = length(eye + sun * max(-dot(eye, sun), 0.0)) - 1.0;
+    return mix(vec3<f32>(1.0, 0.42, 0.12), vec3<f32>(1.0, 0.93, 0.82), smoothstep(0.0, 0.035, height));
 }
 
 struct SunOutput {
@@ -191,6 +244,10 @@ fn vs_sun(@builtin(vertex_index) index: u32) -> SunOutput {
 
 @fragment
 fn fs_sun(in: SunOutput) -> @location(0) vec4<f32> {
+    if hdr() {
+        let sharp = smoothstep(SUN_RADIUS * 0.62, SUN_RADIUS * 0.5, length(in.at * 1.0));
+        return vec4<f32>(sun_color() * sharp * in.strength * 30.0, 0.0);
+    }
     let disc = smoothstep(SUN_RADIUS, SUN_RADIUS * 0.65, length(in.at * 1.0));
     return vec4<f32>(output(vec3<f32>(1.0, 0.95, 0.86) * disc * in.strength * 8.0), 0.0);
 }
@@ -267,6 +324,18 @@ fn vs_patch(
     return out;
 }
 
+// The light of a city. In high dynamic range, the centers are brighter and whiter.
+fn city_glow(light: f32) -> vec3<f32> {
+    let color = vec3<f32>(1.0, 0.62, 0.3) * light;
+    if !hdr() {
+        return color;
+    }
+    // From close by, the lights cover more of the screen, and would drown the rest in their bloom.
+    let far = smoothstep(0.05, 0.9, length(globals.eye.xyz) - 1.0);
+    return color * mix(0.55 + 0.25 * light, 0.8 + 1.6 * light, far)
+        + vec3<f32>(0.9, 0.8, 0.65) * light * light * light * far;
+}
+
 // The ground of a patch that shows `imagery` and `city_light`, under `cloud`:
 // x is how much cloud is over it, y how much is between it and the sun.
 fn patch_ground(in: PatchOutput, imagery: vec3<f32>, city_light: f32, cloud: vec2<f32>) -> vec4<f32> {
@@ -276,7 +345,7 @@ fn patch_ground(in: PatchOutput, imagery: vec3<f32>, city_light: f32, cloud: vec
     let source = in.source * 1.0;
     let moonlight = vec3<f32>(0.03, 0.04, 0.075) * shading.x / 2.4;
     var ground = imagery * in.daylight * (1.0 - cloud.y * 0.45 * source.z)
-        + vec3<f32>(1.0, 0.62, 0.3) * city_light * shading.x * (1.0 - cloud.x * 0.8);
+        + city_glow(city_light) * shading.x * (1.0 - cloud.x * 0.8);
     // The clouds, white in sunlight, reddened at dusk, and faintly blue under the moon.
     ground = mix(ground, in.daylight * 1.05 - moonlight * 0.35, cloud.x * 0.92);
     ground = mix(ground, vec3<f32>(0.4, 0.62, 1.0) * shading.z, shading.y);
@@ -459,12 +528,18 @@ fn vs_glare(@builtin(vertex_index) index: u32) -> GlareOutput {
     let axes = camera_axes(sun);
     let direction = sun * cos(angle) + (axes[0] * cos(turn) + axes[1] * sin(turn)) * sin(angle);
     let towards_sun = cos(angle);
-    let glare = pow(towards_sun, 3000.0) * 2.5 + pow(towards_sun, 250.0) * 0.4 + pow(towards_sun, 40.0) * 0.05;
+    var glare = pow(towards_sun, 3000.0) * 2.5 + pow(towards_sun, 250.0) * 0.4 + pow(towards_sun, 40.0) * 0.05;
+    var tint = vec3<f32>(1.0, 0.95, 0.86);
+    if hdr() {
+        // The bloom brings most of it.
+        glare = pow(towards_sun, 1500.0) * 0.35 + pow(towards_sun, 60.0) * 0.018;
+        tint = sun_color();
+    }
     var out: GlareOutput;
     out.position = globals.view_projection * vec4<f32>(globals.eye.xyz + direction * length(globals.eye.xyz), 1.0);
     // The outer ring fades out.
     let strength = sun_in_view();
-    out.color = vec3<f32>(1.0, 0.95, 0.86) * glare * strength * select(1.0, 0.0, ring >= 1.0);
+    out.color = tint * glare * strength * select(1.0, 0.0, ring >= 1.0);
     // Without the sun in view, it collapses to nothing.
     if strength <= 0.0 {
         out.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
@@ -498,6 +573,7 @@ fn vs_glow(@builtin(vertex_index) index: u32) -> GlowOutput {
     out.position = globals.view_projection * vec4<f32>(point, 1.0);
     out.color = glow / max(alpha, 1e-4);
     out.alpha = alpha;
+    out.point = vec4<f32>(point, 1.0 - ring * ring);
     return out;
 }
 
@@ -605,4 +681,128 @@ fn fs_glint(in: GlintOutput) -> @location(0) vec4<f32> {
     let coast_distance = textureSample(map, map_sampler, in.uv).r - 0.5;
     let land = clamp(coast_distance / max(fwidth(coast_distance), 1e-4) + 0.5, 0.0, 1.0);
     return vec4<f32>(output(vec3<f32>(1.0, 0.92, 0.8) * (in.glint * (1.0 - land))), 0.0);
+}
+
+struct AuroraOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) point: vec3<f32>,
+    // x: the longitude around the pole, y: from the curtain's foot to its top, z: its strength.
+    @location(1) at: vec3<f32>,
+}
+
+const AURORA_SEGMENTS: f32 = 360.0;
+
+fn hash(n: f32) -> f32 {
+    return fract(sin(n * 12.9898) * 43758.547);
+}
+
+// Noise along a circle of `period` cells, so that it closes.
+fn ring_noise(x: f32, period: f32) -> f32 {
+    let cell = floor(x);
+    let f = fract(x);
+    let a = hash(cell - floor(cell / period) * period);
+    let b = hash(cell + 1.0 - floor((cell + 1.0) / period) * period);
+    return mix(a, b, f * f * (3.0 - 2.0 * f));
+}
+
+// Curtains of light around the magnetic poles, three each, where it's night.
+@vertex
+fn vs_aurora(@builtin(vertex_index) index: u32, @builtin(instance_index) curtain: u32) -> AuroraOutput {
+    let corner = index % 6u;
+    let turn = f32(index / 6u + ((0x32u >> corner) & 1u)) / AURORA_SEGMENTS;
+    let up = f32((0x2cu >> corner) & 1u);
+    let time = globals.options.z;
+    let layer = f32(curtain % 3u);
+    // The geomagnetic pole, at 80.7 degrees north and 72.7 degrees west, and the one opposite.
+    let pole = vec3<f32>(-0.1543, 0.9869, 0.0481) * select(1.0, -1.0, curtain >= 3u);
+    let axes = camera_axes(pole);
+    let angle = turn * TAU;
+    let wave = sin(angle * 3.0 + time * 0.05 + layer * 2.0) * 0.022
+        + sin(angle * 11.0 - time * 0.09 + layer) * 0.009
+        + sin(angle * 29.0 + time * 0.16 + layer * 4.0) * 0.0035;
+    let away = 0.37 + layer * 0.032 + wave;
+    let foot = pole * cos(away) + (axes[0] * cos(angle) + axes[1] * sin(angle)) * sin(away);
+    let night = smoothstep(-0.02, -0.25, dot(foot, globals.sun.xyz));
+    let patches = smoothstep(0.25, 0.75, ring_noise(turn * 9.0 + layer * 3.0 + time * 0.02, 9.0));
+    var out: AuroraOutput;
+    out.point = foot * (1.012 + up * (0.035 + 0.012 * layer));
+    out.position = globals.view_projection * vec4<f32>(out.point, 1.0);
+    out.at = vec3<f32>(turn, up, night * (0.25 + 0.75 * patches) * (1.0 - 0.25 * layer) * globals.sun.w);
+    // By day, it collapses to nothing.
+    if out.at.z <= 0.0 {
+        out.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    return out;
+}
+
+@fragment
+fn fs_aurora(in: AuroraOutput) -> @location(0) vec4<f32> {
+    let point = in.point * 1.0;
+    let at = in.at * 1.0;
+    let eye = globals.eye.xyz;
+    let ray = point - eye;
+    let direction = normalize(ray);
+    // Behind the globe: the ray comes closest to its center before it gets to the curtain.
+    let along = -dot(eye, direction);
+    let miss = length(eye + direction * along);
+    let seen = select(1.0, smoothstep(0.999, 1.002, miss), along < length(ray));
+    let time = globals.options.z;
+    let rays = 0.35 + 0.65 * ring_noise(at.x * 420.0 + time * 0.35, 420.0)
+        * (0.5 + 0.5 * ring_noise(at.x * 97.0 - time * 0.22, 97.0));
+    let fade = smoothstep(0.0, 0.10, at.y) * pow(1.0 - at.y, 1.8);
+    let color = mix(vec3<f32>(0.08, 1.0, 0.42), vec3<f32>(0.55, 0.14, 0.85), smoothstep(0.25, 0.85, at.y));
+    let light = color * rays * fade * at.z * seen * 0.7;
+    return vec4<f32>(light, clamp(max(light.g, light.b), 0.0, 1.0));
+}
+
+struct FlareOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) at: vec2<f32>,
+    @location(1) color: vec3<f32>,
+    // Whether it's the streak, rather than a ghost.
+    @location(2) streak: f32,
+}
+
+// The sun's reflections in a camera's lens: a streak through the sun, which flashes as the sun
+// comes up, and faint ghosts on the line through the middle of the screen.
+@vertex
+fn vs_flare(@builtin(vertex_index) index: u32, @builtin(instance_index) part: u32) -> FlareOutput {
+    let corner = vec2<f32>(f32((0x32u >> index) & 1u), f32((0x2cu >> index) & 1u)) * 2.0 - 1.0;
+    let eye = globals.eye.xyz;
+    let sun = globals.sun.xyz;
+    let clip = globals.view_projection * vec4<f32>(eye + sun * length(eye), 1.0);
+    let height = length(eye + sun * max(-dot(eye, sun), 0.0)) - 1.0;
+    let strength = sun_in_view();
+    let flash = 1.0 + 2.5 * smoothstep(0.05, 0.004, height);
+    var out: FlareOutput;
+    out.at = corner;
+    out.streak = select(0.0, 1.0, part == 0u);
+    if clip.w <= 1e-4 || strength <= 0.0 {
+        out.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return out;
+    }
+    let middle = clip.xy / clip.w;
+    // Without the sun on the screen, there's no flare.
+    let inside = smoothstep(1.15, 0.9, max(abs(middle.x), abs(middle.y)));
+    let aspect = globals.viewport.x / globals.viewport.y;
+    if part == 0u {
+        out.position = vec4<f32>(middle + corner * vec2<f32>(1.3, 0.012), 0.0, 1.0);
+        out.color = mix(sun_color(), vec3<f32>(0.45, 0.65, 1.0), 0.35) * strength * inside * flash * 0.4;
+        return out;
+    }
+    let k = f32(part);
+    let place = array<f32, 5>(0.45, 0.1, -0.35, -0.7, -1.15);
+    let size = array<f32, 5>(0.035, 0.018, 0.06, 0.028, 0.13);
+    let at = middle * place[part - 1u];
+    out.position = vec4<f32>(at + corner * size[part - 1u] * vec2<f32>(1.0 / aspect, 1.0), 0.0, 1.0);
+    out.color = (vec3<f32>(0.5) + 0.5 * cos(vec3<f32>(0.0, 2.1, 4.2) + k * 1.7)) * strength * inside * 0.014;
+    return out;
+}
+
+@fragment
+fn fs_flare(in: FlareOutput) -> @location(0) vec4<f32> {
+    let at = in.at * 1.0;
+    let ghost = smoothstep(1.0, 0.85, length(at)) * (0.4 + 0.6 * dot(at, at));
+    let streak = exp(-abs(at.x) * 4.5) * pow(max(1.0 - abs(at.y), 0.0), 3.0) * (1.0 - abs(at.x));
+    return vec4<f32>(in.color * mix(ghost, streak, in.streak), 0.0);
 }

@@ -178,6 +178,8 @@ pub struct Material {
     /// How much the distance haze covers the surface, from 0 to 1. Only high quality draws
     /// it.
     pub haze: f32,
+    /// Shades the surface with `car.wgsl`, for objects only high quality shows.
+    pub car: bool,
 }
 
 impl Material {
@@ -195,6 +197,7 @@ impl Material {
             light_map: None,
             clear_coat: 0.0,
             haze: 1.0,
+            car: false,
         }
     }
 
@@ -285,6 +288,8 @@ pub struct Lights {
     pub zenith: Vec3,
     /// How much of the view the haze covers per meter.
     pub haze_density: f32,
+    /// What the sharpest shadows are around.
+    pub shadow_focus: Vec3,
     /// Only high quality draws these, see `MAX_SPOTS`.
     pub spots: Vec<SpotLight>,
 }
@@ -400,6 +405,7 @@ struct PipelineKey {
     depth_write: bool,
     light_map: bool,
     textured: bool,
+    car: bool,
     /// Selects one of two identical pipelines. NXP's Vivante driver loses parts of a draw
     /// where the next draw overlaps it with the same pipeline, blended or not, so
     /// consecutive draws alternate between the two.
@@ -407,11 +413,13 @@ struct PipelineKey {
 }
 
 /// The floats of `Globals` in `shader.wgsl`.
-const GLOBAL_FLOATS: usize = 8 * 4 + 16 + MAX_SPOTS * 12;
+const GLOBAL_FLOATS: usize = 8 * 4 + 2 * 16 + MAX_SPOTS * 12;
 
 /// Half the size of the square around the camera that the sun's shadow map covers, in
 /// meters.
 const SHADOW_REACH: f32 = 80.0;
+/// The same for the sharper shadow map around `Lights::shadow_focus`.
+const NEAR_SHADOW_REACH: f32 = 9.0;
 const SHADOW_USAGE: wgpu::TextureUsages =
     wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::TEXTURE_BINDING);
 
@@ -424,10 +432,11 @@ const BLOOM_LEVELS: usize = 6;
 /// The size of the sun's shadow map in texels.
 const SHADOW_SIZE: u32 = 2048;
 
-/// The sun's shadow map, and the globals' bind group that has it.
+/// The sun's shadow maps, and the globals' bind group that has them.
 struct Shadow {
     size: u32,
     map: wgpu::TextureView,
+    near_map: wgpu::TextureView,
     globals_bind_group: wgpu::BindGroup,
 }
 
@@ -440,19 +449,21 @@ impl Shadow {
         format: wgpu::TextureFormat,
         size: u32,
     ) -> Self {
-        let map = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("racer shadow map"),
-                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: SHADOW_USAGE,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-            .create_view(&Default::default());
+        let [map, near_map] = ["racer shadow map", "racer near shadow map"].map(|label| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: SHADOW_USAGE,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+                .create_view(&Default::default())
+        });
         let globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout,
@@ -466,9 +477,13 @@ impl Shadow {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&near_map),
+                },
             ],
         });
-        Self { size, map, globals_bind_group }
+        Self { size, map, near_map, globals_bind_group }
     }
 }
 
@@ -665,6 +680,8 @@ pub struct Renderer {
     queue: wgpu::Queue,
     color_format: wgpu::TextureFormat,
     shader: wgpu::ShaderModule,
+    /// Made when high quality draws its first car.
+    car_shader: Option<wgpu::ShaderModule>,
     /// Without and with a light map.
     pipeline_layouts: [wgpu::PipelineLayout; 2],
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
@@ -672,7 +689,8 @@ pub struct Renderer {
     shadow: Shadow,
     /// Only the globals, for drawing the shadow map.
     shadow_globals_bind_group: wgpu::BindGroup,
-    shadow_pipeline: wgpu::RenderPipeline,
+    /// For the shadow map and the near one.
+    shadow_pipelines: [wgpu::RenderPipeline; 2],
     object_layout: wgpu::BindGroupLayout,
     /// Each object's uniforms, `object_stride` bytes apart.
     objects: wgpu::Buffer,
@@ -793,6 +811,16 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let object_layout = uniform_layout(true);
@@ -887,13 +915,16 @@ impl Renderer {
         });
 
         let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
-        let shadow_pipeline = Self::shadow_pipeline(
-            device,
-            &shader,
-            &shadow_globals_layout,
-            &object_layout,
-            shadow_format,
-        );
+        let shadow_pipelines = ["vs_shadow", "vs_near_shadow"].map(|vertex| {
+            Self::shadow_pipeline(
+                device,
+                &shader,
+                vertex,
+                &shadow_globals_layout,
+                &object_layout,
+                shadow_format,
+            )
+        });
         let (light_map_pipeline, light_map_spots, light_map_bind_group) =
             Self::light_map_pipeline(device);
         let white = upload_texture(
@@ -916,12 +947,13 @@ impl Renderer {
             queue: queue.clone(),
             color_format,
             shader,
+            car_shader: None,
             pipeline_layouts,
             pipelines: HashMap::new(),
             globals,
             shadow,
             shadow_globals_bind_group,
-            shadow_pipeline,
+            shadow_pipelines,
             object_layout,
             objects,
             objects_bind_group,
@@ -1019,10 +1051,11 @@ impl Renderer {
         (pipeline, spots, bind_group)
     }
 
-    /// The pipeline that draws the sun's shadow map, with only the depth of the shapes.
+    /// The pipeline that draws one of the sun's shadow maps, with only the depth of the shapes.
     fn shadow_pipeline(
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
+        vertex: &str,
         globals_layout: &wgpu::BindGroupLayout,
         object_layout: &wgpu::BindGroupLayout,
         shadow_format: wgpu::TextureFormat,
@@ -1037,7 +1070,7 @@ impl Renderer {
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: shader,
-                entry_point: Some("vs_shadow"),
+                entry_point: Some(vertex),
                 compilation_options: Default::default(),
                 buffers: &[
                     Some(wgpu::VertexBufferLayout {
@@ -1072,17 +1105,15 @@ impl Renderer {
         })
     }
 
-    /// The sun's view of the square of `SHADOW_REACH` around a point ahead of `camera`,
-    /// snapped to whole texels so the shadows' edges don't crawl as the camera moves.
-    fn shadow_matrix(sun: Vec3, camera: &Camera, size: u32) -> Mat4 {
-        let forward = (camera.rotation * Vec3::NEG_Z).with_y(0.0).normalize_or_zero();
-        let focus = camera.translation + forward * SHADOW_REACH * 0.6;
+    /// The sun's view of the square of `reach` around `focus`, snapped to whole texels so
+    /// the shadows' edges don't crawl as the focus moves.
+    fn shadow_matrix(sun: Vec3, focus: Vec3, reach: f32, size: u32) -> Mat4 {
         let base = Mat4::look_at_rh(sun, Vec3::ZERO, Vec3::Y);
         let p = base.transform_point3(focus);
-        let texel = 2.0 * SHADOW_REACH / size as f32;
+        let texel = 2.0 * reach / size as f32;
         let (x, y) = ((p.x / texel).round() * texel, (p.y / texel).round() * texel);
         let view = Mat4::from_translation(Vec3::new(-x, -y, 0.0)) * base;
-        let (r, depth) = (SHADOW_REACH, -p.z);
+        let (r, depth) = (reach, -p.z);
         Mat4::orthographic_rh(-r, r, -r, r, depth - 350.0, depth + 350.0) * view
     }
 
@@ -1248,6 +1279,18 @@ impl Renderer {
                 (true, false, _) => ("vs_high", "fs_unlit_high"),
                 (true, true, _) => ("vs_high", "fs_lit_high"),
             };
+            let (shader, vertex, fragment) = if key.car {
+                let shader = self.car_shader.get_or_insert_with(|| {
+                    let source = concat!(include_str!("shader.wgsl"), include_str!("car.wgsl"));
+                    self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("racer car"),
+                        source: wgpu::ShaderSource::Wgsl(source.into()),
+                    })
+                });
+                (&*shader, "vs_car", "fs_car")
+            } else {
+                (&self.shader, vertex, fragment)
+            };
             let blend = match key.blend {
                 Blend::Opaque => None,
                 Blend::Alpha => Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -1268,7 +1311,7 @@ impl Renderer {
                 label: Some("racer pipeline"),
                 layout: Some(&self.pipeline_layouts[key.light_map as usize]),
                 vertex: wgpu::VertexState {
-                    module: &self.shader,
+                    module: shader,
                     entry_point: Some(vertex),
                     compilation_options: Default::default(),
                     buffers: &[
@@ -1290,7 +1333,7 @@ impl Renderer {
                     ],
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &self.shader,
+                    module: shader,
                     entry_point: Some(fragment),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
@@ -1415,9 +1458,14 @@ impl Renderer {
         globals.extend(lights.horizon.extend(lights.haze_density).to_array());
         // The shaders take the sun's shadows from the shadow map while `zenith.w` is 1.
         globals.extend(lights.zenith.extend(if per_pixel { 1.0 } else { 0.0 }).to_array());
+        let sun = lights.sun_direction.normalize();
+        let ahead = forward.with_y(0.0).normalize_or_zero() * SHADOW_REACH * 0.6;
         let shadow =
-            Self::shadow_matrix(lights.sun_direction.normalize(), camera, self.shadow.size);
+            Self::shadow_matrix(sun, camera.translation + ahead, SHADOW_REACH, self.shadow.size);
+        let near_shadow =
+            Self::shadow_matrix(sun, lights.shadow_focus, NEAR_SHADOW_REACH, self.shadow.size);
         globals.extend(shadow.to_cols_array());
+        globals.extend(near_shadow.to_cols_array());
         for i in 0..MAX_SPOTS {
             match lights.spots.get(i) {
                 Some(spot) => {
@@ -1510,6 +1558,7 @@ impl Renderer {
                 light_map: object.material.lit.is_some()
                     && (per_pixel || object.material.light_map.is_some()),
                 textured: object.material.texture.is_some(),
+                car: object.material.car,
                 copy: false,
             };
             if let Some(previous) = keys.last() {
@@ -1589,12 +1638,18 @@ impl Renderer {
         let scene_target = hdr_view.as_ref().unwrap_or(target);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        if per_pixel {
+        for (view, pipeline, reach) in [
+            (&self.shadow.map, &self.shadow_pipelines[0], None),
+            (&self.shadow.near_map, &self.shadow_pipelines[1], Some(NEAR_SHADOW_REACH)),
+        ] {
+            if !per_pixel {
+                break;
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("racer shadow"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow.map,
+                    view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1603,12 +1658,29 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
-            pass.set_pipeline(&self.shadow_pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &self.shadow_globals_bind_group, &[]);
+            // Few shapes reach into the near map.
+            let casts = |(center, radius): (Vec3, f32), transform: Mat4| {
+                reach.is_none_or(|reach| {
+                    let scale = transform.x_axis.length().max(transform.y_axis.length());
+                    let scale = scale.max(transform.z_axis.length());
+                    let place = near_shadow.transform_point3(transform.transform_point3(center));
+                    place.truncate().abs().max_element() < 1.0 + radius * scale / reach
+                })
+            };
             // The opaque shapes on the ground cast shadows, not the flat layers below them.
-            for (i, ((object, mesh, ..), &(first, count))) in draws.iter().zip(&ranges).enumerate()
+            for (i, ((object, mesh, world, _, instances), &(first, count))) in
+                draws.iter().zip(&ranges).enumerate()
             {
                 if object.material.blend != Blend::Opaque || object.render_order < 0 {
+                    continue;
+                }
+                let any = match instances {
+                    None => casts(mesh.bounds, *world),
+                    Some(list) => list.iter().any(|i| casts(mesh.bounds, *world * i.transform)),
+                };
+                if !any {
                     continue;
                 }
                 let offset = (i * self.object_stride) as u32;

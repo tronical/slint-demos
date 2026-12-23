@@ -37,6 +37,8 @@ struct Globals {
     zenith: vec4<f32>,
     // From the world to the shadow map's clip space.
     shadow: mat4x4<f32>,
+    // The same for the sharper map around the player's car.
+    near_shadow: mat4x4<f32>,
     spots: array<Spot, 5>,
 }
 
@@ -56,6 +58,7 @@ struct Object {
 // The depth of the shapes seen from the sun, in high quality.
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
+@group(0) @binding(3) var near_shadow_map: texture_depth_2d;
 @group(1) @binding(0) var<uniform> object: Object;
 @group(2) @binding(0) var color_texture: texture_2d<f32>;
 @group(2) @binding(1) var color_sampler: sampler;
@@ -203,6 +206,52 @@ fn vs_shadow(
     return globals.shadow * vec4<f32>(world, 1.0);
 }
 
+@vertex
+fn vs_near_shadow(
+    @location(0) p: vec3<f32>,
+    @location(4) i0: vec4<f32>,
+    @location(5) i1: vec4<f32>,
+    @location(6) i2: vec4<f32>,
+    @location(7) i3: vec4<f32>,
+) -> @builtin(position) vec4<f32> {
+    let q = i0.xyz * p.x + i1.xyz * p.y + i2.xyz * p.z + i3.xyz;
+    let model = object.model;
+    let world = model[0].xyz * q.x + model[1].xyz * q.y + model[2].xyz * q.z + model[3].xyz;
+    return globals.near_shadow * vec4<f32>(world, 1.0);
+}
+
+// How much of the sun reaches a surface: the shadow maps' depths compared around the
+// surface's place in them, nudged out along the normal so surfaces don't shadow themselves.
+fn sunlight_at(world: vec3<f32>, normal: vec3<f32>) -> f32 {
+    if globals.zenith.w < 0.5 {
+        return 1.0;
+    }
+    let far = globals.shadow * vec4<f32>(world + normal * 0.1, 1.0);
+    let near = globals.near_shadow * vec4<f32>(world + normal * 0.02, 1.0);
+    let far_uv = vec2<f32>(far.x * 0.5 + 0.5, 0.5 - far.y * 0.5);
+    let near_uv = vec2<f32>(near.x * 0.5 + 0.5, 0.5 - near.y * 0.5);
+    // The near map fades into the far one towards its edge.
+    let share = 1.0 - smoothstep(0.8, 0.95, max(abs(near.x), abs(near.y)));
+    let far_step = 1.5 / f32(textureDimensions(shadow_map).x);
+    let near_step = 1.5 / f32(textureDimensions(near_shadow_map).x);
+    var lit = vec2<f32>(0.0);
+    for (var dx = -1; dx <= 1; dx++) {
+        for (var dy = -1; dy <= 1; dy++) {
+            let offset = vec2<f32>(f32(dx), f32(dy));
+            if share < 1.0 {
+                let at = far_uv + offset * far_step;
+                lit.x += textureSampleCompareLevel(shadow_map, shadow_sampler, at, far.z);
+            }
+            if share > 0.0 {
+                let at = near_uv + offset * near_step;
+                lit.y += textureSampleCompareLevel(near_shadow_map, shadow_sampler, at, near.z);
+            }
+        }
+    }
+    let inside = all(far_uv > vec2<f32>(0.0)) && all(far_uv < vec2<f32>(1.0)) && far.z < 1.0;
+    return mix(select(1.0, lit.x / 9.0, inside), lit.y / 9.0, share);
+}
+
 struct HighVarying {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -290,31 +339,7 @@ fn fs_lit_high(in: HighVarying) -> @location(0) vec4<f32> {
     let gloss = (1.0 - roughness) * (1.0 - roughness);
     var color = hemisphere * diffuse + sky_reflection * fresnel * gloss;
 
-    // How much of the sun reaches the surface: the shadow map's depths compared around the
-    // surface's place in it, nudged out along the normal so surfaces don't shadow themselves.
-    var sunlit = 1.0;
-    if globals.zenith.w > 0.5 {
-        let in_shadow_map = globals.shadow * vec4<f32>(in.world + normal * 0.1, 1.0);
-        let shadow_uv = vec2<f32>(in_shadow_map.x * 0.5 + 0.5, 0.5 - in_shadow_map.y * 0.5);
-        let texel = 1.0 / f32(textureDimensions(shadow_map).x);
-        let reach = 1;
-        var lit = 0.0;
-        for (var dx = -reach; dx <= reach; dx++) {
-            for (var dy = -reach; dy <= reach; dy++) {
-                let offset = vec2<f32>(f32(dx), f32(dy)) * texel * 1.5;
-                lit += textureSampleCompareLevel(
-                    shadow_map,
-                    shadow_sampler,
-                    shadow_uv + offset,
-                    in_shadow_map.z,
-                );
-            }
-        }
-        let inside = all(shadow_uv > vec2<f32>(0.0)) && all(shadow_uv < vec2<f32>(1.0))
-            && in_shadow_map.z < 1.0;
-        let samples = f32((2 * reach + 1) * (2 * reach + 1));
-        sunlit = select(1.0, lit / samples, inside);
-    }
+    let sunlit = sunlight_at(in.world, normal);
     let sun_light = max(dot(normal, globals.sun_direction.xyz), 0.0) * sunlit;
     let sun_half = normalize(globals.sun_direction.xyz + view);
     let sun_shine = normalization * pow(max(dot(normal, sun_half), 0.0), shininess);

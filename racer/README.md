@@ -20,6 +20,7 @@ cargo run --release
 
 Start in low or medium quality with `--low` or `--medium`, and on a fixed track with `RACER_SEED=4242`.
 The web build starts in medium quality.
+High quality draws detailed cars with a livery, whose paint reflects the track around them.
 The scene's resolution follows the frame rate, and the quality drops when frames take too long, until you pick them in the settings.
 
 ## Running in a Browser

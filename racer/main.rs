@@ -16,6 +16,7 @@ use world::{CameraMode, FrameInput, StartLights, World, hex};
 
 mod adaptive;
 mod camera;
+mod car_detail;
 mod car_model;
 mod cars;
 mod geometry;
@@ -749,7 +750,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             cutting: state.autopilot && state.race.phase == Phase::Racing,
             quality: state.quality,
         };
-        world.update(&frame, dt, size.0 as f32 / size.1 as f32);
+        world.update(renderer, &frame, dt, size.0 as f32 / size.1 as f32);
         let texture = frames.texture(device, size.0, size.1);
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(FRAME_VIEW_FORMAT),

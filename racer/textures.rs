@@ -232,3 +232,121 @@ pub fn checker() -> TextureData {
         }
     })
 }
+
+/// A letter or digit as strokes between points, in a box 0.6 wide and 1 high.
+fn strokes(letter: char) -> &'static [&'static [[f32; 2]]] {
+    match letter {
+        '1' => &[&[[0.08, 0.78], [0.34, 1.0], [0.34, 0.0]]],
+        '2' => &[&[
+            [0.0, 0.8],
+            [0.12, 1.0],
+            [0.48, 1.0],
+            [0.6, 0.85],
+            [0.6, 0.6],
+            [0.0, 0.0],
+            [0.6, 0.0],
+        ]],
+        '4' => &[&[[0.46, 0.0], [0.46, 1.0], [0.0, 0.32], [0.62, 0.32]]],
+        '7' => &[&[[0.0, 1.0], [0.6, 1.0], [0.2, 0.0]]],
+        '8' => &[
+            &[
+                [0.12, 0.53],
+                [0.02, 0.65],
+                [0.02, 0.87],
+                [0.14, 1.0],
+                [0.46, 1.0],
+                [0.58, 0.87],
+                [0.58, 0.65],
+                [0.48, 0.53],
+                [0.12, 0.53],
+            ],
+            &[
+                [0.12, 0.53],
+                [0.0, 0.4],
+                [0.0, 0.13],
+                [0.12, 0.0],
+                [0.48, 0.0],
+                [0.6, 0.13],
+                [0.6, 0.4],
+                [0.48, 0.53],
+            ],
+        ],
+        'S' => &[&[
+            [0.6, 0.84],
+            [0.48, 1.0],
+            [0.12, 1.0],
+            [0.0, 0.87],
+            [0.0, 0.64],
+            [0.12, 0.52],
+            [0.48, 0.48],
+            [0.6, 0.36],
+            [0.6, 0.13],
+            [0.48, 0.0],
+            [0.12, 0.0],
+            [0.0, 0.16],
+        ]],
+        'L' => &[&[[0.0, 1.0], [0.0, 0.0], [0.55, 0.0]]],
+        'I' => &[&[[0.3, 1.0], [0.3, 0.0]]],
+        'N' => &[&[[0.0, 0.0], [0.0, 1.0], [0.6, 0.0], [0.6, 1.0]]],
+        'T' => &[&[[0.0, 1.0], [0.6, 1.0]], &[[0.3, 1.0], [0.3, 0.0]]],
+        _ => &[],
+    }
+}
+
+/// Which text of `decals` is where, in texels: its left, top, and height.
+const DECAL_TEXTS: [(&str, f32, f32, f32); 6] = [
+    ("24", 21.0, 192.0, 96.0),
+    ("7", 262.0, 192.0, 96.0),
+    ("11", 421.0, 192.0, 96.0),
+    ("42", 621.0, 192.0, 96.0),
+    ("88", 821.0, 192.0, 96.0),
+    ("SLINT", 24.0, 368.0, 96.0),
+];
+
+/// The cars' decals, white with alpha apart from the logo: the Slint logo at the top left,
+/// the cars' numbers in cells of 200 texels below, and the tires' lettering.
+pub fn decals() -> TextureData {
+    const WIDTH: u32 = 1024;
+    const HEIGHT: u32 = 512;
+    let mut texels = [255, 255, 255, 0].repeat((WIDTH * HEIGHT) as usize);
+    let logo = image::load_from_memory(include_bytes!("ui/slint-logo-simple-dark-large.png"))
+        .expect("the logo is a valid PNG")
+        .into_rgba8();
+    let mut put = |x: u32, y: u32, texel: [u8; 4]| {
+        texels[((y * WIDTH + x) * 4) as usize..][..4].copy_from_slice(&texel);
+    };
+    for (x, y, texel) in logo.enumerate_pixels() {
+        put(x + 16, y + 16, texel.0);
+    }
+    for (text, left, top, height) in DECAL_TEXTS {
+        let advance = 0.86 * height;
+        let width = text.len() as f32 * advance;
+        for y in (top - 16.0) as u32..(top + height + 16.0) as u32 {
+            for x in (left - 16.0) as u32..(left + width + 16.0) as u32 {
+                let up = (top + height - y as f32 - 0.5) / height;
+                // Slanted to the right, as if at speed.
+                let across = (x as f32 + 0.5 - left) / height - up * 0.18;
+                let mut nearest = f32::MAX;
+                for (i, letter) in text.chars().enumerate() {
+                    let p = [across - i as f32 * 0.86 - 0.02, up];
+                    for line in strokes(letter) {
+                        for ends in line.windows(2) {
+                            nearest = nearest.min(segment_distance(p, ends[0], ends[1]));
+                        }
+                    }
+                }
+                let alpha = smoothstep(0.105, 0.09, nearest);
+                put(x, y, [255, 255, 255, (alpha * 255.0) as u8]);
+            }
+        }
+    }
+    with_mipmaps(WIDTH, HEIGHT, texels, false)
+}
+
+/// The distance of `p` from the line between `a` and `b`.
+fn segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let (along, to) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+    let length = along[0] * along[0] + along[1] * along[1];
+    let t = ((to[0] * along[0] + to[1] * along[1]) / length).clamp(0.0, 1.0);
+    (to[0] - along[0] * t).hypot(to[1] - along[1] * t)
+}

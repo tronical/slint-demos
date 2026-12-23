@@ -45,7 +45,7 @@ struct Ring {
 }
 
 /// A point on a superellipse of the given exponent: 2 is an ellipse, higher is boxier.
-fn superellipse(angle: f32, exponent: f32) -> Vec2 {
+pub fn superellipse(angle: f32, exponent: f32) -> Vec2 {
     let (sin, cos) = angle.sin_cos();
     let power = 2.0 / exponent;
     Vec2::new(cos.signum() * cos.abs().powf(power), sin.signum() * sin.abs().powf(power))

@@ -12,7 +12,6 @@ use glam::{Mat4, Quat, Vec2, Vec3, Vec3Swizzles, Vec4};
 
 use crate::Quality;
 use crate::camera::Director;
-use crate::car_model;
 use crate::cars::{self, Car, HALF_LENGTH, WALL, WHEEL_RADIUS};
 use crate::geometry::{self, Section};
 use crate::renderer::{
@@ -26,6 +25,7 @@ use crate::track::{
 };
 use crate::trees;
 use crate::yaw_towards;
+use crate::{car_detail, car_model};
 
 /// The size of the squares on the ground that the track's meshes are split by, in meters.
 const TRACK_CHUNK: f32 = 100.0;
@@ -618,6 +618,8 @@ pub struct World {
     paint: Node,
     trim: Node,
     wheels: Node,
+    /// High quality's cars: their bodies and wheels, made when it first shows.
+    detailed_cars: Option<[Node; 2]>,
     shadows: Node,
     beams: Node,
     time: f32,
@@ -789,6 +791,7 @@ impl World {
             paint,
             trim,
             wheels,
+            detailed_cars: None,
             shadows,
             beams,
             time: 0.0,
@@ -1313,8 +1316,11 @@ impl World {
     }
 
     /// Moves the cars and the camera, and lights the start lights.
-    pub fn update(&mut self, frame: &FrameInput, dt: f32, aspect: f32) {
+    pub fn update(&mut self, renderer: &Renderer, frame: &FrameInput, dt: f32, aspect: f32) {
         self.time += dt;
+        if frame.quality == Quality::High && self.detailed_cars.is_none() {
+            self.detailed_cars = Some(self.add_detailed_cars(renderer));
+        }
         let detailed = frame.quality != Quality::Low;
         self.apply_quality(detailed);
         // The chevrons run along the pads.
@@ -1334,6 +1340,7 @@ impl World {
         self.scene.object(self.glows).instances = Some(glows);
 
         let player = &frame.cars[0];
+        self.scene.lights.shadow_focus = player.position;
         let view = match frame.camera {
             CameraMode::Bumper if !frame.cutting => self.director.bumper(player),
             _ => self.director.view(player, frame.track, frame.cutting, dt),
@@ -1371,10 +1378,24 @@ impl World {
             .collect();
     }
 
+    fn add_detailed_cars(&mut self, renderer: &Renderer) -> [Node; 2] {
+        let meshes = car_detail::meshes();
+        let material = Material {
+            texture: Some(renderer.create_texture(&textures::decals())),
+            car: true,
+            ..standard(Vec3::ONE, 0.0, 0.0, None)
+        };
+        [&meshes.body, &meshes.wheel].map(|geometry| {
+            let mesh = renderer.create_mesh(geometry);
+            self.scene.add_instanced(&mesh, &material)
+        })
+    }
+
     /// Draws each car: its body, wheels, lights, shadow, and the light of its headlights
     /// on the road. Cars in a tunnel get darker.
     fn place_cars(&mut self, frame: &FrameInput, glows: &mut Vec<Instance>) {
         let detailed = frame.quality != Quality::Low;
+        let high = frame.quality == Quality::High;
         let (mut paint, mut trim, mut wheels, mut shadows, mut beams) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let speed_share = |car: &Car| (car.speed / cars::TOP_SPEED).clamp(-1.0, 1.0);
@@ -1396,9 +1417,18 @@ impl World {
             let rotation = Quat::from_rotation_y(car.yaw)
                 * Quat::from_rotation_z(roll)
                 * Quat::from_rotation_x(pitch + slope);
-            let body = Mat4::from_rotation_translation(rotation, car.position);
-            paint.push(instance(body, color * light));
-            trim.push(instance(body, Vec3::splat(light)));
+            // Low and medium quality draw the light and shade below the cars well above the
+            // road, for the sake of coarse depth buffers. High quality has everything in place.
+            let (lift, spot_y) = if high { (ROAD_Y, ROAD_Y) } else { (0.0, POOL_Y + 0.01) };
+            let body = Mat4::from_rotation_translation(rotation, car.position + Vec3::Y * lift);
+            if high {
+                // `car.wgsl` takes the daylight from the alpha.
+                let color = color.extend(light);
+                paint.push(Instance { transform: body, color });
+            } else {
+                paint.push(instance(body, color * light));
+                trim.push(instance(body, Vec3::splat(light)));
+            }
             for (x, z, steers, width) in car_model::WHEELS {
                 let steer = if steers { -car.steer * 0.4 } else { 0.0 };
                 let wheel = body
@@ -1407,7 +1437,13 @@ impl World {
                     * Mat4::from_rotation_x(-car.wheel_angle)
                     * Mat4::from_rotation_z(FRAC_PI_2)
                     * Mat4::from_scale(Vec3::new(WHEEL_RADIUS, width, WHEEL_RADIUS));
-                wheels.push(instance(wheel, Vec3::splat(light)));
+                wheels.push(if high {
+                    // With how much the turning blurs the wheel, in eighths.
+                    let blur = (speed_share(car).abs() * 12.0).min(8.0).round();
+                    Instance { transform: wheel, color: color.extend(light + 2.0 * blur) }
+                } else {
+                    instance(wheel, Vec3::splat(light))
+                });
             }
             for (place, size, color) in car_model::lights(car) {
                 glows.push(instance(
@@ -1418,7 +1454,7 @@ impl World {
             let flat = Quat::from_rotation_y(car.yaw);
             shadows.push(Instance {
                 transform: oriented(
-                    car.position + Vec3::Y * (POOL_Y + 0.01),
+                    car.position + Vec3::Y * spot_y,
                     flat,
                     Vec3::new(2.8, 1.0, 5.6),
                 ),
@@ -1429,12 +1465,21 @@ impl World {
             // high quality draw the light of the headlights.
             if detailed {
                 let road = frame.track.frame_at(car.progress() + 9.0).0.y;
-                let ahead = (car.position + car.forward() * 9.0).with_y(road + POOL_Y + 0.02);
+                let ahead = (car.position + car.forward() * 9.0).with_y(road + spot_y + 0.01);
                 beams.push(instance(
                     oriented(ahead, flat, Vec3::new(6.0, 1.0, 13.0)),
                     hex(LAMP_WARM, 0.12 + 0.3 * cover),
                 ));
             }
+        }
+        if let Some([bodies, detailed_wheels]) = self.detailed_cars {
+            let (body_list, wheel_list) = if high {
+                (std::mem::take(&mut paint), std::mem::take(&mut wheels))
+            } else {
+                Default::default()
+            };
+            self.scene.object(bodies).instances = Some(body_list);
+            self.scene.object(detailed_wheels).instances = Some(wheel_list);
         }
         for (node, list) in [
             (self.paint, paint),

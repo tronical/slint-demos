@@ -715,6 +715,23 @@ pub struct Renderer {
     light_map_bind_group: wgpu::BindGroup,
 }
 
+/// The passes that draw the scene's shapes, each only the ones that show in it.
+#[derive(Clone, Copy)]
+enum Pass {
+    Scene,
+    Shadow,
+    NearShadow,
+}
+
+const PASSES: usize = 3;
+
+/// What the passes draw of an object, by `Pass`.
+enum Drawn<'a> {
+    /// The object itself, or not.
+    Once([bool; PASSES]),
+    Instances([Vec<&'a Instance>; PASSES]),
+}
+
 /// Multisampling for medium and high quality. It costs little on tile-based GPUs, but about
 /// 3 ms per frame at 720p on NXP's Vivante GPU.
 const SAMPLES: u32 = 4;
@@ -1385,8 +1402,17 @@ impl Renderer {
         let depth_scale = camera.far / (camera.near - camera.far);
         let projection = [focal / camera.aspect, focal, depth_scale, depth_scale * camera.near];
 
-        // High quality draws what's out of view too, since it may cast a shadow into view.
-        let cull = !per_pixel;
+        let sun = scene.lights.sun_direction.normalize();
+        let ahead = forward.with_y(0.0).normalize_or_zero() * SHADOW_REACH * 0.6;
+        let shadow =
+            Self::shadow_matrix(sun, camera.translation + ahead, SHADOW_REACH, self.shadow.size);
+        let near_shadow = Self::shadow_matrix(
+            sun,
+            scene.lights.shadow_focus,
+            NEAR_SHADOW_REACH,
+            self.shadow.size,
+        );
+
         let planes = frustum_planes(
             Mat4::perspective_rh(
                 camera.fov_degrees.to_radians(),
@@ -1395,14 +1421,25 @@ impl Renderer {
                 camera.far,
             ) * view,
         );
-        let visible = |(center, radius): (Vec3, f32), transform: Mat4| {
+        // Which passes a shape is in, by `Pass`: what's out of view may still cast a shadow
+        // into it.
+        let passes = |(center, radius): (Vec3, f32), transform: Mat4, casts: bool| {
             let center = transform.transform_point3(center);
             let scale = transform
                 .x_axis
                 .length()
                 .max(transform.y_axis.length())
                 .max(transform.z_axis.length());
-            !cull || planes.iter().all(|plane| plane.dot(center.extend(1.0)) >= -radius * scale)
+            let radius = radius * scale;
+            let in_map = |map: &Mat4, reach: f32| {
+                let place = map.transform_point3(center).truncate().abs();
+                casts && place.max_element() < 1.0 + radius / reach
+            };
+            [
+                planes.iter().all(|plane| plane.dot(center.extend(1.0)) >= -radius),
+                in_map(&shadow, SHADOW_REACH),
+                in_map(&near_shadow, NEAR_SHADOW_REACH),
+            ]
         };
 
         let mut cache = vec![None; scene.objects.len()];
@@ -1416,20 +1453,29 @@ impl Renderer {
                 continue;
             }
             let Some(world) = scene.world_transform(index, &mut cache) else { continue };
+            // The opaque shapes on the ground cast shadows, not the flat layers below them.
+            let casts =
+                per_pixel && object.material.blend == Blend::Opaque && object.render_order >= 0;
             // Instances sort by their mean position.
             let (center, instances) = match &object.instances {
-                None if !visible(mesh.bounds, world) => continue,
-                None => (world.w_axis.truncate(), None),
-                Some(instances) => {
-                    let instances: Vec<_> = instances
-                        .iter()
-                        .filter(|i| visible(mesh.bounds, world * i.transform))
-                        .collect();
-                    if instances.is_empty() {
+                None => {
+                    let drawn = passes(mesh.bounds, world, casts);
+                    if drawn == [false; PASSES] {
                         continue;
                     }
-                    let sum: Vec3 = instances.iter().map(|i| i.transform.w_axis.truncate()).sum();
-                    (world.transform_point3(sum / instances.len() as f32), Some(instances))
+                    (world.w_axis.truncate(), Drawn::Once(drawn))
+                }
+                Some(instances) => {
+                    let mut lists: [Vec<&Instance>; PASSES] = Default::default();
+                    for instance in instances {
+                        let drawn = passes(mesh.bounds, world * instance.transform, casts);
+                        for (list, _) in lists.iter_mut().zip(drawn).filter(|(_, drawn)| *drawn) {
+                            list.push(instance);
+                        }
+                    }
+                    let Some(shown) = lists.iter().find(|list| !list.is_empty()) else { continue };
+                    let sum: Vec3 = shown.iter().map(|i| i.transform.w_axis.truncate()).sum();
+                    (world.transform_point3(sum / shown.len() as f32), Drawn::Instances(lists))
                 }
             };
             let depth = (center - camera.translation).dot(forward);
@@ -1458,12 +1504,6 @@ impl Renderer {
         globals.extend(lights.horizon.extend(lights.haze_density).to_array());
         // The shaders take the sun's shadows from the shadow map while `zenith.w` is 1.
         globals.extend(lights.zenith.extend(if per_pixel { 1.0 } else { 0.0 }).to_array());
-        let sun = lights.sun_direction.normalize();
-        let ahead = forward.with_y(0.0).normalize_or_zero() * SHADOW_REACH * 0.6;
-        let shadow =
-            Self::shadow_matrix(sun, camera.translation + ahead, SHADOW_REACH, self.shadow.size);
-        let near_shadow =
-            Self::shadow_matrix(sun, lights.shadow_focus, NEAR_SHADOW_REACH, self.shadow.size);
         globals.extend(shadow.to_cols_array());
         globals.extend(near_shadow.to_cols_array());
         for i in 0..MAX_SPOTS {
@@ -1488,27 +1528,30 @@ impl Renderer {
         let mut instances = Vec::new();
         instances.extend(Mat4::IDENTITY.to_cols_array());
         instances.extend([1.0; 4]);
-        // Each draw's first instance and their count.
+        // Each draw's first instance and their count, by `Pass`.
         let mut ranges = Vec::with_capacity(draws.len());
         // Instances are placed relative to the camera, which keeps the vertex shader's
         // numbers small near it.
         let at_camera = Mat4::from_translation(camera.translation);
         let from_camera = Mat4::from_translation(-camera.translation);
-        for (i, (object, _, world, _, visible_instances)) in draws.iter().enumerate() {
+        for (i, (object, _, world, _, drawn)) in draws.iter().enumerate() {
             let material = &object.material;
             let (roughness, metalness) = material.lit.unwrap_or((1.0, 0.0));
-            let model = match visible_instances {
-                Some(list) => {
-                    ranges.push((instances.len() / INSTANCE_FLOATS, list.len() as u32));
-                    for instance in list {
-                        instances
-                            .extend((from_camera * *world * instance.transform).to_cols_array());
-                        instances.extend(instance.color.to_array());
-                    }
+            let model = match drawn {
+                Drawn::Instances(lists) => {
+                    ranges.push(lists.each_ref().map(|list| {
+                        let first = instances.len() / INSTANCE_FLOATS;
+                        for instance in list {
+                            let transform = from_camera * *world * instance.transform;
+                            instances.extend(transform.to_cols_array());
+                            instances.extend(instance.color.to_array());
+                        }
+                        (first, list.len() as u32)
+                    }));
                     at_camera
                 }
-                None => {
-                    ranges.push((0, 1));
+                Drawn::Once(passes) => {
+                    ranges.push(passes.map(|drawn| (0, drawn as u32)));
                     *world
                 }
             };
@@ -1638,9 +1681,9 @@ impl Renderer {
         let scene_target = hdr_view.as_ref().unwrap_or(target);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        for (view, pipeline, reach) in [
-            (&self.shadow.map, &self.shadow_pipelines[0], None),
-            (&self.shadow.near_map, &self.shadow_pipelines[1], Some(NEAR_SHADOW_REACH)),
+        for (shadow_pass, view, pipeline) in [
+            (Pass::Shadow, &self.shadow.map, &self.shadow_pipelines[0]),
+            (Pass::NearShadow, &self.shadow.near_map, &self.shadow_pipelines[1]),
         ] {
             if !per_pixel {
                 break;
@@ -1660,27 +1703,9 @@ impl Renderer {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &self.shadow_globals_bind_group, &[]);
-            // Few shapes reach into the near map.
-            let casts = |(center, radius): (Vec3, f32), transform: Mat4| {
-                reach.is_none_or(|reach| {
-                    let scale = transform.x_axis.length().max(transform.y_axis.length());
-                    let scale = scale.max(transform.z_axis.length());
-                    let place = near_shadow.transform_point3(transform.transform_point3(center));
-                    place.truncate().abs().max_element() < 1.0 + radius * scale / reach
-                })
-            };
-            // The opaque shapes on the ground cast shadows, not the flat layers below them.
-            for (i, ((object, mesh, world, _, instances), &(first, count))) in
-                draws.iter().zip(&ranges).enumerate()
-            {
-                if object.material.blend != Blend::Opaque || object.render_order < 0 {
-                    continue;
-                }
-                let any = match instances {
-                    None => casts(mesh.bounds, *world),
-                    Some(list) => list.iter().any(|i| casts(mesh.bounds, *world * i.transform)),
-                };
-                if !any {
+            for (i, ((_, mesh, ..), ranges)) in draws.iter().zip(&ranges).enumerate() {
+                let (first, count) = ranges[shadow_pass as usize];
+                if count == 0 {
                     continue;
                 }
                 let offset = (i * self.object_stride) as u32;
@@ -1722,9 +1747,13 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.shadow.globals_bind_group, &[]);
             let mut current_key = None;
-            for (i, (((object, mesh, ..), key), &(first, count))) in
+            for (i, (((object, mesh, ..), key), ranges)) in
                 draws.iter().zip(&keys).zip(&ranges).enumerate()
             {
+                let (first, count) = ranges[Pass::Scene as usize];
+                if count == 0 {
+                    continue;
+                }
                 if current_key != Some(*key) {
                     pass.set_pipeline(&self.pipelines[key]);
                     current_key = Some(*key);

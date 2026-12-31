@@ -24,6 +24,7 @@ mod bloom;
 mod camera;
 mod clouds;
 mod compress;
+mod culling;
 mod flight;
 #[allow(dead_code)]
 mod gibs;

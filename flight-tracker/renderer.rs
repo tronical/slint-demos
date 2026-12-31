@@ -11,6 +11,7 @@ use wgpu::util::DeviceExt;
 
 use crate::bloom::{self, Bloom};
 use crate::compress;
+use crate::culling::{Chunks, View};
 use crate::map;
 use crate::patches;
 use crate::tiles;
@@ -64,7 +65,7 @@ const MAX_ROUTE_SEGMENTS: usize = 1536;
 /// How many patches fit into the buffer for them.
 const MAX_PATCHES: usize = 2048;
 /// How many stars there are around the globe.
-const STARS: u32 = 9000;
+const STARS: usize = 9000;
 /// The vertices of `vs_glow`, `vs_glare`, `vs_limb`, and `vs_glint` in `globe.wgsl`: six for each
 /// of their segments, by their rings.
 const GLOW_VERTICES: u32 = 6 * 128 * 7;
@@ -303,9 +304,10 @@ pub struct Renderer {
     pipeline_layout: wgpu::PipelineLayout,
     bloom: Option<Bloom>,
     border_segments: wgpu::Buffer,
-    border_segment_count: u32,
+    border_chunks: Chunks,
     route_segments: wgpu::Buffer,
     stars: wgpu::Buffer,
+    star_chunks: Chunks,
     patch_vertices: wgpu::Buffer,
     patch_indices: wgpu::Buffer,
     patch_ranges: [(i32, std::ops::Range<u32>); patches::SEGMENTS.len()],
@@ -745,9 +747,11 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let sky = patches::stars(STARS);
+        let star_chunks = Chunks::new(&sky, |&[x, y, z, ..]| vec![Vec3::new(x, y, z)]);
         let stars = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globe stars"),
-            contents: bytemuck::cast_slice(&patches::stars(STARS as usize)),
+            contents: bytemuck::cast_slice(&sky),
             usage: wgpu::BufferUsages::VERTEX,
         });
         Self {
@@ -761,12 +765,13 @@ impl Renderer {
             bloom: None,
             route_segments,
             stars,
+            star_chunks,
             patch_vertices,
             patch_indices,
             patch_ranges,
             patch_instances,
             border_segments,
-            border_segment_count: segments.len() as u32,
+            border_chunks: Chunks::new(&segments, |ends| ends.map(Vec3::from).to_vec()),
             encode_srgb: !format.has_srgb_suffix(),
             layout,
             samplers,
@@ -906,9 +911,15 @@ impl Renderer {
 
     /// Draws the globe of `frame` as the patches of `patches.rs`, with its smooth outline and
     /// the sun's glint on the water.
-    fn draw_patches(&self, pass: &mut wgpu::RenderPass, frame: &Frame, draw: &Pipelines) {
+    fn draw_patches(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        frame: &Frame,
+        view: &View,
+        draw: &Pipelines,
+    ) {
         let sun = (frame.night > 0.0).then_some(frame.sun);
-        let patches = patches::patches(frame.eye, sun, &frame.windows);
+        let patches = patches::patches(frame.eye, view, sun, &frame.windows);
         let mut instances: Vec<patches::Patch> =
             patches.0.iter().flat_map(|group| group.iter().flatten()).copied().collect();
         instances.truncate(MAX_PATCHES);
@@ -970,6 +981,7 @@ impl Renderer {
         globals[31] = frame.clouds;
         self.queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&globals));
 
+        let view = View::new(frame.view_projection, frame.eye);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // In the frame's commands, since a submission of their own takes long on some GPUs.
         self.draw_tile(&mut encoder);
@@ -996,7 +1008,9 @@ impl Renderer {
             if frame.space > 0.0 {
                 pass.set_pipeline(&draw.stars);
                 pass.set_vertex_buffer(0, self.stars.slice(..));
-                pass.draw(0..3, 0..STARS);
+                for stars in self.star_chunks.in_sky(&view) {
+                    pass.draw(0..3, stars);
+                }
                 // The globe covers the sun where it's in front of it.
                 pass.set_pipeline(&draw.sun);
                 pass.draw(0..6, 0..1);
@@ -1004,7 +1018,7 @@ impl Renderer {
             // The patches cover the glow where it reaches under the globe's outline.
             pass.set_pipeline(&draw.glow);
             pass.draw(0..GLOW_VERTICES, 0..1);
-            self.draw_patches(&mut pass, frame, draw);
+            self.draw_patches(&mut pass, frame, &view, draw);
             if let Some(aurora) = draw.aurora.as_ref().filter(|_| frame.night > 0.0) {
                 pass.set_pipeline(aurora);
                 pass.draw(0..AURORA_VERTICES, 0..AURORA_CURTAINS);
@@ -1021,7 +1035,9 @@ impl Renderer {
             if frame.borders > 0.0 {
                 pass.set_pipeline(&draw.border);
                 pass.set_vertex_buffer(0, self.border_segments.slice(..));
-                pass.draw(0..6, 0..self.border_segment_count);
+                for segments in self.border_chunks.on_ground(&view) {
+                    pass.draw(0..6, segments);
+                }
             }
         }
         if let Some(bloom) = &self.bloom {

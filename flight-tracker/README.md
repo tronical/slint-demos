@@ -83,6 +83,7 @@ Slint renders with wgpu, and the demo renders the globe on Slint's own device:
   The globe renders into a texture that holds light brighter than the screen shows, and that light spills over what's around it.
   This quality also colors the dawn along the horizon, and adds the sun's flare and the aurora around the magnetic poles.
   On OpenGL and WebGL, high quality does without all of these.
+- `culling.rs` leaves out the patches, stars, and borders outside of the camera's view, before they reach the GPU.
 - `tiles.rs` shows sharper imagery where the camera looks, once it comes close.
   It fetches the same Blue Marble as tiles from NASA's GIBS, up to ten times as fine, and replaces the globe's own imagery around that point.
   On the night side, it fetches the lights of the Black Marble the same way, except in low quality.

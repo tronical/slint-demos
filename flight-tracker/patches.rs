@@ -14,6 +14,7 @@
 
 use glam::{Vec2, Vec3};
 
+use crate::culling::{Sphere, View};
 use crate::gibs::{self, FIRST_ZOOM, LEVELS};
 use crate::tiles::{WINDOW_FLOATS, WINDOW_TILES};
 
@@ -122,11 +123,16 @@ impl Window {
     }
 }
 
-/// The patches that show the globe from `eye`, with the detail windows in `windows`:
+/// The patches that show the globe from `eye` in `view`, with the detail windows in `windows`:
 /// those of the day's imagery, then those of the night's lights.
 /// The lights show where the ground is dark, with the `sun` in its direction, unless the whole
 /// globe is lit.
-pub fn patches(eye: Vec3, sun: Option<Vec3>, windows: &[[f32; WINDOW_FLOATS]]) -> Patches {
+pub fn patches(
+    eye: Vec3,
+    view: &View,
+    sun: Option<Vec3>,
+    windows: &[[f32; WINDOW_FLOATS]],
+) -> Patches {
     let windows: Vec<Option<Window>> = windows.iter().map(Window::new).collect();
     let (day, night) = windows.split_at(LEVELS);
     let day = Tiles { windows: day, first_layer: 0, tile: Kind::Tile, fading: Kind::FadingTile };
@@ -142,16 +148,9 @@ pub fn patches(eye: Vec3, sun: Option<Vec3>, windows: &[[f32; WINDOW_FLOATS]]) -
     let horizon = (1.0 / distance).min(1.0).acos();
     for row in 0..rows {
         for column in 0..columns {
-            let size = Vec2::new(1.0 / columns as f32, 1.0 / rows as f32);
-            let corner = Vec2::new(column as f32, row as f32) * size;
+            let (middle, reach) = extent((columns, rows), (column, row));
             // A cell is in view where its middle is no further beyond the horizon than its
             // corners are from its middle.
-            let middle = on_globe(corner + size / 2.0);
-            let reach = [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::ONE]
-                .map(|at| on_globe(corner + size * at).dot(middle))
-                .into_iter()
-                .fold(1.0, f32::min)
-                .acos();
             if middle.dot(towards_eye).clamp(-1.0, 1.0).acos() > horizon + reach {
                 continue;
             }
@@ -162,7 +161,7 @@ pub fn patches(eye: Vec3, sun: Option<Vec3>, windows: &[[f32; WINDOW_FLOATS]]) -
                 middle.dot(sun).clamp(-1.0, 1.0).acos() - reach > (-0.06f32).acos()
             });
             let tiles = if dark { &night } else { &day };
-            cell(&mut patches, tiles, 0, (columns, rows), (column, row), Source::Map);
+            cell(&mut patches, view, tiles, 0, (columns, rows), (column, row), Source::Map);
         }
     }
     patches
@@ -175,16 +174,35 @@ fn on_globe(uv: Vec2) -> Vec3 {
     Vec3::new(latitude.cos() * longitude.sin(), latitude.sin(), latitude.cos() * longitude.cos())
 }
 
-/// Adds the patches of the cell at `column` and `row` of the grid at `depth`, which has
+/// The middle of the cell at `column` and `row` of a grid, and the angle from there to its
+/// furthest corner.
+fn extent((columns, rows): (i64, i64), (column, row): (i64, i64)) -> (Vec3, f32) {
+    let size = Vec2::new(1.0 / columns as f32, 1.0 / rows as f32);
+    let corner = Vec2::new(column as f32, row as f32) * size;
+    let middle = on_globe(corner + size / 2.0);
+    let reach = [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::ONE]
+        .map(|at| on_globe(corner + size * at).dot(middle))
+        .into_iter()
+        .fold(1.0, f32::min)
+        .acos();
+    (middle, reach)
+}
+
+/// Adds the patches in `view` of the cell at `column` and `row` of the grid at `depth`, which has
 /// `columns` and `rows`. `above` is the imagery that the cell shows unless it has its own.
 fn cell(
     patches: &mut Patches,
+    view: &View,
     tiles: &Tiles,
     depth: usize,
     (columns, rows): (i64, i64),
     (column, row): (i64, i64),
     above: Source,
 ) {
+    let (middle, reach) = extent((columns, rows), (column, row));
+    if !view.sees(&Sphere { center: middle, radius: 2.0 * (reach / 2.0).sin() }) {
+        return;
+    }
     let windows = tiles.windows;
     let edge = |index: i64, count: i64| index as f32 / count as f32;
     let rect =
@@ -218,7 +236,7 @@ fn cell(
     if finer && depth + 1 < LEVELS {
         for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
             let at = (column * 2 + i, row * 2 + j);
-            cell(patches, tiles, depth + 1, (columns * 2, rows * 2), at, source);
+            cell(patches, view, tiles, depth + 1, (columns * 2, rows * 2), at, source);
         }
         return;
     }
@@ -240,7 +258,7 @@ pub fn stars(count: usize) -> Vec<[f32; 6]> {
         state ^= state << 17;
         (state >> 40) as f32 / (1u64 << 24) as f32
     };
-    (0..count)
+    let mut stars: Vec<[f32; 6]> = (0..count)
         .map(|_| {
             // Evenly over the sphere.
             let (height, turn) = (random() * 2.0 - 1.0, random() * std::f32::consts::TAU);
@@ -248,5 +266,11 @@ pub fn stars(count: usize) -> Vec<[f32; 6]> {
             let brightness = (random().powi(2) * 2.0).min(1.0);
             [around * turn.cos(), height, around * turn.sin(), brightness, random(), random()]
         })
-        .collect()
+        .collect();
+    // Neighbors in the sky next to each other, for `culling::Chunks`: in bands, and around them.
+    stars.sort_by_cached_key(|[x, height, z, ..]| {
+        let band = ((height + 1.0) * 6.0) as i32;
+        (band, (x.atan2(*z) * 1000.0) as i32)
+    });
+    stars
 }

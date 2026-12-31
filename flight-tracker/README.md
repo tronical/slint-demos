@@ -79,6 +79,11 @@ Slint renders with wgpu, and the demo renders the globe on Slint's own device:
   The atmosphere's glow, the sun's glare, and the stars are meshes of their own.
   The ground is NASA's Blue Marble for July, and the lights on the night side are its Black Marble, both 4096 pixels wide.
   `compress.rs` compresses it to BC1 or ETC2, whichever the GPU supports, to an eighth of its size in GPU memory.
+- `bloom.rs` gives high quality its glow.
+  The globe renders into a texture that holds light brighter than the screen shows, and that light spills over what's around it.
+  This quality also colors the dawn along the horizon, and adds the sun's flare and the aurora around the magnetic poles.
+  On OpenGL and WebGL, high quality does without all of these.
+- `culling.rs` leaves out the patches, stars, and borders outside of the camera's view, before they reach the GPU.
 - `tiles.rs` shows sharper imagery where the camera looks, once it comes close.
   It fetches the same Blue Marble as tiles from NASA's GIBS, up to ten times as fine, and replaces the globe's own imagery around that point.
   On the night side, it fetches the lights of the Black Marble the same way, except in low quality.
@@ -97,6 +102,7 @@ Slint renders with wgpu, and the demo renders the globe on Slint's own device:
   The globe's place there shows the middle of a frame rendered for the whole window, so it grows to the window seamlessly, as space and the stars fade in.
 - `adaptive.rs` keeps the frame rate near 60 fps, or near what the display reaches: it lowers the globe's render scale first, then the quality.
   High quality blurs the globe behind the panels, and medium and low show flat panels.
+  It also renders in high dynamic range, see `bloom.rs`.
   Low also filters the imagery more simply, and renders the globe at no more than one pixel per logical pixel.
   The settings pick a quality, or Auto.
 - The aircraft, the airports, and the city names are ordinary Slint elements.

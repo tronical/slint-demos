@@ -20,9 +20,11 @@ use renderer::{Frame, Renderer, RouteSegment};
 mod adaptive;
 mod atlas;
 mod background;
+mod bloom;
 mod camera;
 mod clouds;
 mod compress;
+mod culling;
 mod flight;
 #[allow(dead_code)]
 mod gibs;
@@ -1607,6 +1609,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 space: zoom_progress,
                 windows,
                 anisotropic: app.get_quality() != Quality::Low,
+                hdr: app.get_quality() == Quality::High,
                 route,
                 clouds: match clouds_since {
                     Some(since) if app.get_clouds() => {
@@ -1616,6 +1619,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 },
             },
             &view,
+            largest,
         );
         if let Ok(image) = texture.try_into() {
             app.set_texture(image);

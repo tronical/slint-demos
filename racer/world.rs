@@ -12,6 +12,8 @@ use glam::{Mat4, Quat, Vec2, Vec3, Vec3Swizzles, Vec4};
 
 use crate::Quality;
 use crate::camera::Director;
+use crate::car_detail::{self, Detail};
+use crate::car_model;
 use crate::cars::{self, Car, HALF_LENGTH, WALL, WHEEL_RADIUS};
 use crate::geometry::{self, Section};
 use crate::renderer::{
@@ -25,7 +27,6 @@ use crate::track::{
 };
 use crate::trees;
 use crate::yaw_towards;
-use crate::{car_detail, car_model};
 
 /// The size of the squares on the ground that the track's meshes are split by, in meters.
 const TRACK_CHUNK: f32 = 100.0;
@@ -1379,16 +1380,21 @@ impl World {
     }
 
     fn add_detailed_cars(&mut self, renderer: &Renderer) -> [Node; 2] {
-        let meshes = car_detail::meshes();
+        let [full, half] = [Detail::Full, Detail::Half].map(car_detail::meshes);
         let material = Material {
             texture: Some(renderer.create_texture(&textures::decals())),
             car: true,
             ..standard(Vec3::ONE, 0.0, 0.0, None)
         };
-        [&meshes.body, &meshes.wheel].map(|geometry| {
-            let mesh = renderer.create_mesh(geometry);
-            self.scene.add_instanced(&mesh, &material)
-        })
+        // Below these sizes, the meshes look the same.
+        [(&full.body, &half.body, 200.0), (&full.wheel, &half.wheel, 36.0)].map(
+            |(full, half, pixels)| {
+                let mesh = renderer.create_mesh(full);
+                let node = self.scene.add_instanced(&mesh, &material);
+                self.scene.object(node).distant = Some((renderer.create_mesh(half), pixels));
+                node
+            },
+        )
     }
 
     /// Draws each car: its body, wheels, lights, shadow, and the light of its headlights

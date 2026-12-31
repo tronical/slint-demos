@@ -218,6 +218,9 @@ pub struct Object {
     /// Also hides the children.
     pub visible: bool,
     pub mesh: Option<Rc<Mesh>>,
+    /// A coarser mesh of the same shape, for its shadows, and for where the shape is less than
+    /// this many pixels across. Only for objects with instances.
+    pub distant: Option<(Rc<Mesh>, f32)>,
     pub material: Material,
     /// Objects with a higher order draw later, whatever their distance, among the opaque
     /// and among the transparent objects. Objects with a negative order are layers under
@@ -248,6 +251,7 @@ impl Object {
             scale: Vec3::ONE,
             visible: true,
             mesh,
+            distant: None,
             material,
             render_order: 0,
             instances: None,
@@ -719,11 +723,13 @@ pub struct Renderer {
 #[derive(Clone, Copy)]
 enum Pass {
     Scene,
+    /// The same as `Scene`, with the objects' `distant` meshes.
+    DistantScene,
     Shadow,
     NearShadow,
 }
 
-const PASSES: usize = 3;
+const PASSES: usize = 4;
 
 /// What the passes draw of an object, by `Pass`.
 enum Drawn<'a> {
@@ -1423,7 +1429,10 @@ impl Renderer {
         );
         // Which passes a shape is in, by `Pass`: what's out of view may still cast a shadow
         // into it.
-        let passes = |(center, radius): (Vec3, f32), transform: Mat4, casts: bool| {
+        let passes = |(center, radius): (Vec3, f32),
+                      transform: Mat4,
+                      casts: bool,
+                      distant_below: Option<f32>| {
             let center = transform.transform_point3(center);
             let scale = transform
                 .x_axis
@@ -1435,8 +1444,12 @@ impl Renderer {
                 let place = map.transform_point3(center).truncate().abs();
                 casts && place.max_element() < 1.0 + radius / reach
             };
+            let in_view = planes.iter().all(|plane| plane.dot(center.extend(1.0)) >= -radius);
+            let pixels = radius * focal * size.1 as f32 / center.distance(camera.translation);
+            let distant = distant_below.is_some_and(|below| pixels < below);
             [
-                planes.iter().all(|plane| plane.dot(center.extend(1.0)) >= -radius),
+                in_view && !distant,
+                in_view && distant,
                 in_map(&shadow, SHADOW_REACH),
                 in_map(&near_shadow, NEAR_SHADOW_REACH),
             ]
@@ -1459,16 +1472,18 @@ impl Renderer {
             // Instances sort by their mean position.
             let (center, instances) = match &object.instances {
                 None => {
-                    let drawn = passes(mesh.bounds, world, casts);
+                    let drawn = passes(mesh.bounds, world, casts, None);
                     if drawn == [false; PASSES] {
                         continue;
                     }
                     (world.w_axis.truncate(), Drawn::Once(drawn))
                 }
                 Some(instances) => {
+                    let distant_below = object.distant.as_ref().map(|(_, below)| *below);
                     let mut lists: [Vec<&Instance>; PASSES] = Default::default();
                     for instance in instances {
-                        let drawn = passes(mesh.bounds, world * instance.transform, casts);
+                        let drawn =
+                            passes(mesh.bounds, world * instance.transform, casts, distant_below);
                         for (list, _) in lists.iter_mut().zip(drawn).filter(|(_, drawn)| *drawn) {
                             list.push(instance);
                         }
@@ -1703,11 +1718,12 @@ impl Renderer {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &self.shadow_globals_bind_group, &[]);
-            for (i, ((_, mesh, ..), ranges)) in draws.iter().zip(&ranges).enumerate() {
+            for (i, ((object, mesh, ..), ranges)) in draws.iter().zip(&ranges).enumerate() {
                 let (first, count) = ranges[shadow_pass as usize];
                 if count == 0 {
                     continue;
                 }
+                let mesh = object.distant.as_ref().map_or(*mesh, |(distant, _)| distant);
                 let offset = (i * self.object_stride) as u32;
                 pass.set_bind_group(1, &self.objects_bind_group, &[offset]);
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));
@@ -1750,8 +1766,9 @@ impl Renderer {
             for (i, (((object, mesh, ..), key), ranges)) in
                 draws.iter().zip(&keys).zip(&ranges).enumerate()
             {
-                let (first, count) = ranges[Pass::Scene as usize];
-                if count == 0 {
+                let near = ranges[Pass::Scene as usize];
+                let distant = ranges[Pass::DistantScene as usize];
+                if near.1 + distant.1 == 0 {
                     continue;
                 }
                 if current_key != Some(*key) {
@@ -1766,11 +1783,15 @@ impl Renderer {
                     let light_map = object.material.light_map.as_ref().unwrap_or(&self.no_light);
                     pass.set_bind_group(3, &light_map.bind_groups[0], &[]);
                 }
-                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                let first = (first * INSTANCE_FLOATS * 4) as u64;
-                pass.set_vertex_buffer(1, self.instances.slice(first..));
-                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.index_count, 0, 0..count);
+                let distant_mesh = object.distant.as_ref().map(|(mesh, _)| mesh);
+                for (mesh, (first, count)) in [(Some(*mesh), near), (distant_mesh, distant)] {
+                    let Some(mesh) = mesh.filter(|_| count > 0) else { continue };
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    let first = (first * INSTANCE_FLOATS * 4) as u64;
+                    pass.set_vertex_buffer(1, self.instances.slice(first..));
+                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..count);
+                }
             }
         }
         if let (true, Some(bloom)) = (bloom, &self.bloom) {

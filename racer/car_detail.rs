@@ -38,6 +38,24 @@ enum Surface {
     Wing = 8,
 }
 
+/// How finely the meshes follow the car's shape.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Detail {
+    Full,
+    /// Half the points in each direction, for cars that are small on screen.
+    Half,
+}
+
+impl Detail {
+    fn count(self, full: usize) -> usize {
+        if self == Detail::Full { full } else { (full / 2).max(3) }
+    }
+
+    fn spacing(self) -> f32 {
+        if self == Detail::Full { 1.0 } else { 2.0 }
+    }
+}
+
 pub struct DetailedMeshes {
     pub body: Geometry,
     /// A wheel of radius 1 and width 1 around the Y axis.
@@ -79,7 +97,8 @@ fn curve<const N: usize>(keys: &[[f32; N]], at: f32) -> [f32; N] {
 }
 
 /// Points through `keys`, `steps` between each two.
-fn smooth_path(keys: &[Vec3], steps: usize) -> Vec<Vec3> {
+fn smooth_path(detail: Detail, keys: &[Vec3], steps: usize) -> Vec<Vec3> {
+    let steps = detail.count(steps);
     let last = keys.len() - 1;
     let mut points = Vec::new();
     for i in 0..last {
@@ -256,7 +275,14 @@ fn surface(rows: &[Vec<Vec3>], crease: f32, closed: bool) -> Geometry {
 }
 
 /// A tube along `points`, `half_width` wide sideways and `half_height` high.
-fn tube(points: &[Vec3], half_width: f32, half_height: f32, sides: usize) -> Geometry {
+fn tube(
+    detail: Detail,
+    points: &[Vec3],
+    half_width: f32,
+    half_height: f32,
+    sides: usize,
+) -> Geometry {
+    let sides = detail.count(sides);
     let last = points.len() - 1;
     let rows: Vec<Vec<Vec3>> = (0..=last)
         .map(|i| {
@@ -276,14 +302,15 @@ fn tube(points: &[Vec3], half_width: f32, half_height: f32, sides: usize) -> Geo
 }
 
 /// A suspension arm from `a` to `b` with a flat, wing-like profile along the car.
-fn arm(a: Vec3, b: Vec3, chord: f32) -> Geometry {
+fn arm(detail: Detail, a: Vec3, b: Vec3, chord: f32) -> Geometry {
+    let sides = detail.count(12);
     let along = (b - a).normalize();
     let back = (Vec3::Z - along * along.z).normalize();
     let up = back.cross(along);
     let rows = [a, b].map(|end| {
-        (0..12)
+        (0..sides)
             .map(|k| {
-                let (sin, cos) = (k as f32 / 12.0 * TAU).sin_cos();
+                let (sin, cos) = (k as f32 / sides as f32 * TAU).sin_cos();
                 end + back * cos * chord / 2.0 + up * sin * chord * 0.16
             })
             .collect()
@@ -305,16 +332,16 @@ struct Station {
 }
 
 /// A wing through `stations`, curved downward to press the car onto the road.
-fn wing(stations: &[Station]) -> Geometry {
-    const HALF: usize = 8;
+fn wing(detail: Detail, stations: &[Station]) -> Geometry {
+    let half = detail.count(8);
     let rows: Vec<Vec<Vec3>> = stations
         .iter()
         .map(|s| {
             let (sin, cos) = s.angle.sin_cos();
-            (0..HALF * 2)
+            (0..half * 2)
                 .map(|k| {
-                    let upper = k < HALF;
-                    let step = if upper { k } else { 2 * HALF - k } as f32 / HALF as f32;
+                    let upper = k < half;
+                    let step = if upper { k } else { 2 * half - k } as f32 / half as f32;
                     let x = (1.0 - (step * PI).cos()) / 2.0;
                     // The thickness of the NACA four-digit profiles.
                     let depth = 5.0
@@ -340,14 +367,14 @@ fn plate(outline: &[[f32; 2]], thickness: f32, x: impl Fn(f32, f32) -> f32) -> G
     skin(&rows, 0.5)
 }
 
-fn ellipsoid(center: Vec3, size: Vec3) -> Geometry {
-    const RINGS: usize = 14;
-    let rows: Vec<Vec<Vec3>> = (1..RINGS)
+fn ellipsoid(detail: Detail, center: Vec3, size: Vec3) -> Geometry {
+    let (rings, sides) = (detail.count(14), detail.count(24));
+    let rows: Vec<Vec<Vec3>> = (1..rings)
         .map(|r| {
-            let (sin_lat, cos_lat) = (r as f32 / RINGS as f32 * PI).sin_cos();
-            (0..24)
+            let (sin_lat, cos_lat) = (r as f32 / rings as f32 * PI).sin_cos();
+            (0..sides)
                 .map(|s| {
-                    let (sin, cos) = (s as f32 / 24.0 * TAU).sin_cos();
+                    let (sin, cos) = (s as f32 / sides as f32 * TAU).sin_cos();
                     center + Vec3::new(sin_lat * cos, cos_lat, sin_lat * sin) * size
                 })
                 .collect()
@@ -357,12 +384,13 @@ fn ellipsoid(center: Vec3, size: Vec3) -> Geometry {
 }
 
 /// A box with rounded edges, made of a superellipse swept along `z`.
-fn rounded_box(center: Vec3, half: Vec3) -> Geometry {
+fn rounded_box(detail: Detail, center: Vec3, half: Vec3) -> Geometry {
+    let sides = detail.count(20);
     let rows: Vec<Vec<Vec3>> = [(-1.0, 0.8), (-0.8, 1.0), (0.8, 1.0), (1.0, 0.8)]
         .map(|(z, share): (f32, f32)| {
-            (0..20)
+            (0..sides)
                 .map(|k| {
-                    let p = superellipse(k as f32 / 20.0 * TAU, 5.0);
+                    let p = superellipse(k as f32 / sides as f32 * TAU, 5.0);
                     center + Vec3::new(p.x * half.x * share, p.y * half.y * share, z * half.z)
                 })
                 .collect()
@@ -372,14 +400,14 @@ fn rounded_box(center: Vec3, half: Vec3) -> Geometry {
 }
 
 /// A surface turned around the Y axis through `profile` of radii and heights.
-fn lathe(profile: &[[f32; 2]], crease: f32, closed: bool) -> Geometry {
-    const SEGMENTS: usize = 48;
+fn lathe(detail: Detail, profile: &[[f32; 2]], crease: f32, closed: bool) -> Geometry {
+    let segments = detail.count(48);
     let rows: Vec<Vec<Vec3>> = profile
         .iter()
         .map(|&[radius, y]| {
-            (0..SEGMENTS)
+            (0..segments)
                 .map(|s| {
-                    let (sin, cos) = (s as f32 / SEGMENTS as f32 * TAU).sin_cos();
+                    let (sin, cos) = (s as f32 / segments as f32 * TAU).sin_cos();
                     Vec3::new(radius * cos, y, radius * sin)
                 })
                 .collect()
@@ -437,20 +465,20 @@ fn body_section(z: f32) -> Section {
     Section { center_x: 0.0, half_width, bottom, middle, top, top_exponent, bottom_exponent }
 }
 
-fn body() -> Geometry {
+fn body(detail: Detail) -> Geometry {
     // Closer together around the cockpit's opening.
     let mut places = Vec::new();
     let mut z = -2.42;
     while z < 2.02 {
         places.push(z);
         let near_cockpit = (z - COCKPIT_Z).abs() < COCKPIT_HALF.y + 0.05;
-        z += if z < -2.3 || near_cockpit { 0.03 } else { 0.09 };
+        z += if z < -2.3 || near_cockpit { 0.03 } else { 0.09 } * detail.spacing();
     }
     places.push(2.02);
     let rows: Vec<Vec<Vec3>> = places
         .iter()
         .map(|&z| {
-            let mut row = body_section(z).at(z, 64);
+            let mut row = body_section(z).at(z, detail.count(64));
             for p in &mut row {
                 let inside = in_cockpit(p.x, z);
                 if p.y > 0.46 && inside < 1.0 {
@@ -464,11 +492,11 @@ fn body() -> Geometry {
 }
 
 /// The padded edge around the cockpit's opening, which rises beside the driver's helmet.
-fn coaming() -> Geometry {
-    const STEPS: usize = 72;
-    let points: Vec<Vec3> = (0..=STEPS)
+fn coaming(detail: Detail) -> Geometry {
+    let steps = detail.count(72);
+    let points: Vec<Vec3> = (0..=steps)
         .map(|k| {
-            let p = superellipse(k as f32 / STEPS as f32 * TAU, COCKPIT_EXPONENT) * COCKPIT_HALF;
+            let p = superellipse(k as f32 / steps as f32 * TAU, COCKPIT_EXPONENT) * COCKPIT_HALF;
             let z = COCKPIT_Z + p.y;
             let s = body_section(z);
             let across = (p.x / s.half_width).abs().powf(s.top_exponent);
@@ -476,11 +504,18 @@ fn coaming() -> Geometry {
             Vec3::new(p.x, y + 0.004 + 0.03 * smoothstep(-0.1, 0.3, z), z)
         })
         .collect();
-    tube(&points, 0.017, 0.02, 10)
+    tube(detail, &points, 0.017, 0.02, 10)
 }
 
 /// A shell from a dark inlet, over its lip, and along `places`.
-fn intake(section: impl Fn(f32) -> Section, front: f32, back: f32, sides: usize) -> [Geometry; 2] {
+fn intake(
+    detail: Detail,
+    section: impl Fn(f32) -> Section,
+    front: f32,
+    back: f32,
+    sides: usize,
+) -> [Geometry; 2] {
+    let sides = detail.count(sides);
     let scaled = |z: f32, share: f32| {
         let row = section(front).at(z, sides);
         let center = row.iter().sum::<Vec3>() / sides as f32;
@@ -489,7 +524,7 @@ fn intake(section: impl Fn(f32) -> Section, front: f32, back: f32, sides: usize)
             .collect::<Vec<_>>()
     };
     let inlet = skin(&[scaled(front + 0.02, 0.88), scaled(front + 0.024, 0.88)], 0.5);
-    let count = ((back - front) / 0.085).ceil() as usize;
+    let count = ((back - front) / 0.085 / detail.spacing()).ceil() as usize;
     let mut rows =
         vec![scaled(front + 0.05, 0.86), scaled(front + 0.012, 0.88), scaled(front, 0.94)];
     rows.extend((0..=count).map(|k| {
@@ -532,10 +567,11 @@ fn sidepod(z: f32) -> Section {
 }
 
 /// The floor between the wheels, rising into the diffuser at the back.
-fn floor() -> Geometry {
-    let rows: Vec<Vec<Vec3>> = (0..=48)
+fn floor(detail: Detail) -> Geometry {
+    let (along, across) = (detail.count(48), detail.count(12) as i32);
+    let rows: Vec<Vec<Vec3>> = (0..=along)
         .map(|k| {
-            let z = -0.98 + k as f32 / 48.0 * 3.08;
+            let z = -0.98 + k as f32 / along as f32 * 3.08;
             let [_, half_width, y] = curve(
                 &[
                     [-0.98, 0.34, 0.1],
@@ -553,15 +589,15 @@ fn floor() -> Geometry {
             );
             let curl = |x: f32| 0.035 * smoothstep(0.85, 1.0, x.abs() / half_width);
             let edge = |x: f32, height: f32| Vec3::new(x, y + height + curl(x), z);
-            const ACROSS: i32 = 12;
-            let xs = (-ACROSS..=ACROSS).map(|i| i as f32 / ACROSS as f32 * half_width);
+            let xs = (-across..=across).map(|i| i as f32 / across as f32 * half_width);
             xs.clone().map(|x| edge(x, 0.0)).chain(xs.rev().map(|x| edge(x, 0.018))).collect()
         })
         .collect();
     skin(&rows, 0.7)
 }
 
-fn front_wing(body: &mut Geometry, carbon: Vec3) {
+fn front_wing(detail: Detail, body: &mut Geometry, carbon: Vec3) {
+    let steps = detail.count(12);
     // Each element's leading edge at the center, its chord, its angle, and its inner end.
     let elements = [
         (Vec2::new(0.092, -2.48), 0.25, 0.06, 0.0),
@@ -570,9 +606,9 @@ fn front_wing(body: &mut Geometry, carbon: Vec3) {
         (Vec2::new(0.232, -2.045), 0.12, 0.56, 0.115),
     ];
     for (i, (front, chord, angle, inner)) in elements.into_iter().enumerate() {
-        let stations: Vec<Station> = (0..=12)
+        let stations: Vec<Station> = (0..=steps)
             .map(|k| {
-                let x = inner + (0.925 - inner) * k as f32 / 12.0;
+                let x = inner + (0.925 - inner) * k as f32 / steps as f32;
                 let s = x / 0.925;
                 // Flat at the nose, steepest halfway out, and lower towards the wheel.
                 let load = 0.45 + 0.55 * smoothstep(0.08, 0.5, s) - 0.35 * smoothstep(0.65, 1.0, s);
@@ -588,7 +624,7 @@ fn front_wing(body: &mut Geometry, carbon: Vec3) {
             .collect();
         let surface = if i == 0 { Surface::Carbon } else { Surface::Wing };
         let color = if i == 0 { carbon } else { Vec3::ONE };
-        add_both(body, wing(&stations), surface, color);
+        add_both(body, wing(detail, &stations), surface, color);
     }
     let outline = [
         [-2.47, 0.055],
@@ -606,12 +642,13 @@ fn front_wing(body: &mut Geometry, carbon: Vec3) {
     add_both(body, end, Surface::Wing, Vec3::ONE);
 }
 
-fn rear_wing(body: &mut Geometry, carbon: Vec3) {
+fn rear_wing(detail: Detail, body: &mut Geometry, carbon: Vec3) {
+    let steps = detail.count(24);
     const HALF_SPAN: f32 = 0.765;
     let element = |front: Vec2, chord: f32, angle: f32, dip: f32, half_span: f32| {
-        let stations: Vec<Station> = (0..=24)
+        let stations: Vec<Station> = (0..=steps)
             .map(|k| {
-                let s = k as f32 / 12.0 - 1.0;
+                let s = k as f32 / steps as f32 * 2.0 - 1.0;
                 let drop = dip * (1.0 - smoothstep(0.35, 0.85, s.abs()));
                 Station {
                     front: Vec3::new(s * half_span, front.x - drop, front.y),
@@ -622,7 +659,7 @@ fn rear_wing(body: &mut Geometry, carbon: Vec3) {
                 }
             })
             .collect();
-        wing(&stations)
+        wing(detail, &stations)
     };
     let main = element(Vec2::new(0.985, 1.79), 0.36, 0.16, 0.05, HALF_SPAN);
     add(body, main, Surface::Wing, Vec3::ONE);
@@ -647,6 +684,7 @@ fn rear_wing(body: &mut Geometry, carbon: Vec3) {
     add_both(body, plate(&outline, 0.018, |_, _| 0.77), Surface::Wing, Vec3::ONE);
     // The swan-neck pylons that hold the main plane from above, and the flap's actuator.
     let neck = smooth_path(
+        detail,
         &[
             Vec3::new(0.075, 0.45, 1.88),
             Vec3::new(0.075, 0.75, 1.79),
@@ -656,29 +694,30 @@ fn rear_wing(body: &mut Geometry, carbon: Vec3) {
         ],
         6,
     );
-    add_both(body, tube(&neck, 0.009, 0.032, 10), Surface::Carbon, carbon);
-    let actuator = ellipsoid(Vec3::new(0.0, 1.09, 2.03), Vec3::new(0.022, 0.03, 0.12));
+    add_both(body, tube(detail, &neck, 0.009, 0.032, 10), Surface::Carbon, carbon);
+    let actuator = ellipsoid(detail, Vec3::new(0.0, 1.09, 2.03), Vec3::new(0.022, 0.03, 0.12));
     add(body, actuator, Surface::Carbon, carbon);
 }
 
-fn cockpit(body: &mut Geometry, carbon: Vec3) {
+fn cockpit(detail: Detail, body: &mut Geometry, carbon: Vec3) {
     let dark = hex(0x101114, 1.0);
-    add(body, coaming(), Surface::Matte, hex(0x1b1c1f, 1.0));
-    let helmet = ellipsoid(Vec3::new(0.0, 0.785, 0.02), Vec3::new(0.122, 0.135, 0.152));
+    add(body, coaming(detail), Surface::Matte, hex(0x1b1c1f, 1.0));
+    let helmet = ellipsoid(detail, Vec3::new(0.0, 0.785, 0.02), Vec3::new(0.122, 0.135, 0.152));
     add(body, helmet, Surface::Helmet, Vec3::ONE);
-    let shoulders = ellipsoid(Vec3::new(0.0, 0.55, 0.1), Vec3::new(0.21, 0.12, 0.13));
+    let shoulders = ellipsoid(detail, Vec3::new(0.0, 0.55, 0.1), Vec3::new(0.21, 0.12, 0.13));
     add(body, shoulders, Surface::Matte, hex(0x2a2c32, 1.0));
-    let headrest = rounded_box(Vec3::new(0.0, 0.7, 0.33), Vec3::new(0.17, 0.09, 0.07));
+    let headrest = rounded_box(detail, Vec3::new(0.0, 0.7, 0.33), Vec3::new(0.17, 0.09, 0.07));
     add(body, headrest, Surface::Matte, dark);
-    let rim = rounded_box(Vec3::new(0.0, 0.6, -0.27), Vec3::new(0.13, 0.065, 0.014));
+    let rim = rounded_box(detail, Vec3::new(0.0, 0.6, -0.27), Vec3::new(0.13, 0.065, 0.014));
     add(body, rim, Surface::Carbon, carbon);
-    let screen = rounded_box(Vec3::new(0.0, 0.615, -0.252), Vec3::new(0.045, 0.028, 0.006));
+    let screen = rounded_box(detail, Vec3::new(0.0, 0.615, -0.252), Vec3::new(0.045, 0.028, 0.006));
     add(body, screen, Surface::Glass, hex(0x0a2030, 1.0));
-    let glove = ellipsoid(Vec3::new(0.125, 0.6, -0.26), Vec3::new(0.03, 0.045, 0.038));
+    let glove = ellipsoid(detail, Vec3::new(0.125, 0.6, -0.26), Vec3::new(0.03, 0.045, 0.038));
     add_both(body, glove, Surface::Matte, hex(0xb8bcc4, 1.0));
 
     let titanium = hex(0x24262b, 1.0);
     let hoop = smooth_path(
+        detail,
         &[
             Vec3::new(0.262, 0.62, 0.42),
             Vec3::new(0.268, 0.76, 0.36),
@@ -696,24 +735,25 @@ fn cockpit(body: &mut Geometry, carbon: Vec3) {
         ],
         6,
     );
-    add(body, tube(&hoop, 0.02, 0.028, 12), Surface::Carbon, titanium);
+    add(body, tube(detail, &hoop, 0.02, 0.028, 12), Surface::Carbon, titanium);
     let pillar = smooth_path(
+        detail,
         &[Vec3::new(0.0, 0.58, -0.74), Vec3::new(0.0, 0.8, -0.61), Vec3::new(0.0, 0.935, -0.47)],
         6,
     );
-    add(body, tube(&pillar, 0.014, 0.034, 12), Surface::Carbon, titanium);
+    add(body, tube(detail, &pillar, 0.014, 0.034, 12), Surface::Carbon, titanium);
 
-    let mirror = rounded_box(Vec3::new(0.5, 0.725, -0.5), Vec3::new(0.092, 0.034, 0.034));
+    let mirror = rounded_box(detail, Vec3::new(0.5, 0.725, -0.5), Vec3::new(0.092, 0.034, 0.034));
     add_both(body, mirror, Surface::Paint, Vec3::ONE);
-    let glass = rounded_box(Vec3::new(0.5, 0.725, -0.468), Vec3::new(0.08, 0.026, 0.005));
+    let glass = rounded_box(detail, Vec3::new(0.5, 0.725, -0.468), Vec3::new(0.08, 0.026, 0.005));
     add_both(body, glass, Surface::Glass, hex(0x30343a, 1.0));
     for foot in [Vec3::new(0.29, 0.6, -0.46), Vec3::new(0.5, 0.56, -0.44)] {
-        let stalk = arm(foot, Vec3::new(0.48, 0.71, -0.5), 0.028);
+        let stalk = arm(detail, foot, Vec3::new(0.48, 0.71, -0.5), 0.028);
         add_both(body, stalk, Surface::Carbon, carbon);
     }
 }
 
-fn suspension(body: &mut Geometry, carbon: Vec3) {
+fn suspension(detail: Detail, body: &mut Geometry, carbon: Vec3) {
     let v = Vec3::new;
     let arms = [
         // In front: the lower and upper wishbones, the pushrod, and the track rod.
@@ -731,24 +771,25 @@ fn suspension(body: &mut Geometry, carbon: Vec3) {
         (v(0.12, 0.44, 1.3), v(0.7, 0.26, 1.35), 0.036),
     ];
     for (from, to, chord) in arms {
-        add_both(body, arm(from, to, chord), Surface::Carbon, carbon);
+        add_both(body, arm(detail, from, to, chord), Surface::Carbon, carbon);
     }
-    let shaft = tube(&[v(0.1, 0.32, 1.35), v(0.72, 0.36, 1.35)], 0.022, 0.022, 12);
+    let shaft = tube(detail, &[v(0.1, 0.32, 1.35), v(0.72, 0.36, 1.35)], 0.022, 0.022, 12);
     add_both(body, shaft, Surface::Metal, hex(0x6a6e75, 1.0));
     for (x, z, _, width) in [WHEELS[1], WHEELS[3]] {
         // The brake drum inside the wheel, with its cooling duct.
-        let drum = lathe(&[[0.215, 0.0], [0.225, 0.02], [0.225, 0.16], [0.2, 0.18]], 0.6, true);
+        let drum =
+            lathe(detail, &[[0.215, 0.0], [0.225, 0.02], [0.225, 0.16], [0.2, 0.18]], 0.6, true);
         let place = Vec3::new(x - width / 2.0 - 0.03, WHEEL_RADIUS, z);
         let mut turned = Geometry::default();
         let rotation = Quat::from_rotation_z(-PI / 2.0);
         geometry::append(&mut turned, &drum, (place, rotation, Vec3::ONE), Vec3::ONE);
         add_both(body, turned, Surface::Carbon, carbon);
-        let duct = rounded_box(place + v(-0.03, 0.03, -0.14), v(0.035, 0.1, 0.06));
+        let duct = rounded_box(detail, place + v(-0.03, 0.03, -0.14), v(0.035, 0.1, 0.06));
         add_both(body, duct, Surface::Carbon, carbon);
     }
 }
 
-fn wheel() -> Geometry {
+fn wheel(detail: Detail) -> Geometry {
     let mut wheel = Geometry::default();
     let half = [
         [0.655, 0.42],
@@ -764,11 +805,16 @@ fn wheel() -> Geometry {
     ];
     let mirrored = half.iter().rev().map(|&[r, y]| [r, -y]);
     let tire: Vec<[f32; 2]> = half.iter().copied().chain(mirrored).collect();
-    add(&mut wheel, lathe(&tire, 1.0, false), Surface::Rubber, hex(0x121316, 1.0));
+    add(&mut wheel, lathe(detail, &tire, 1.0, false), Surface::Rubber, hex(0x121316, 1.0));
     // Each side's rim, cover, and wheel nut turn inside out from the hub.
     for side in [-1.0, 1.0] {
         let turn = |profile: &[[f32; 2]]| {
-            lathe(&profile.iter().map(|&[r, y]| [r, y * side]).collect::<Vec<_>>(), 0.5, false)
+            lathe(
+                detail,
+                &profile.iter().map(|&[r, y]| [r, y * side]).collect::<Vec<_>>(),
+                0.5,
+                false,
+            )
         };
         let rim = [[0.6, 0.3], [0.61, 0.415], [0.625, 0.445], [0.65, 0.45], [0.662, 0.43]];
         add(&mut wheel, turn(&rim), Surface::Metal, hex(0xa8adb5, 1.0));
@@ -782,8 +828,8 @@ fn wheel() -> Geometry {
 
 /// Writes into each vertex's `u` how much of its surroundings it sees past the car itself:
 /// the car's depth seen from directions all around, compared with the vertices' own.
-fn occlude(body: &mut Geometry, wheel: &Geometry) {
-    const DIRECTIONS: usize = 64;
+fn occlude(detail: Detail, body: &mut Geometry, wheel: &Geometry) {
+    let directions = detail.count(64);
     const SIZE: usize = 200;
     const REACH: f32 = 2.75;
     let mut shape = Geometry::default();
@@ -800,9 +846,9 @@ fn occlude(body: &mut Geometry, wheel: &Geometry) {
     let center = Vec3::new(0.0, 0.5, -0.05);
     let mut open = vec![(0.0f32, 0.0f32); body.positions.len()];
     let mut depths = vec![f32::MIN; SIZE * SIZE];
-    for d in 0..DIRECTIONS {
+    for d in 0..directions {
         // Directions evenly spread over the sphere along a spiral.
-        let y = 1.0 - (d as f32 + 0.5) / DIRECTIONS as f32 * 2.0;
+        let y = 1.0 - (d as f32 + 0.5) / directions as f32 * 2.0;
         let (sin, cos) = (d as f32 * 2.399_963).sin_cos();
         let r = (1.0 - y * y).sqrt();
         let towards = Vec3::new(r * cos, y, r * sin);
@@ -861,15 +907,15 @@ fn draw_depth(depths: &mut [f32], size: usize, [a, b, c]: [Vec3; 3]) {
     }
 }
 
-pub fn meshes() -> DetailedMeshes {
+pub fn meshes(detail: Detail) -> DetailedMeshes {
     let carbon = hex(0x1c1e22, 1.0);
     let mut car = Geometry::default();
-    add(&mut car, body(), Surface::Paint, Vec3::ONE);
+    add(&mut car, body(detail), Surface::Paint, Vec3::ONE);
     let black = hex(0x040405, 1.0);
-    let [cover, airbox] = intake(engine_cover, 0.44, 1.88, 36);
+    let [cover, airbox] = intake(detail, engine_cover, 0.44, 1.88, 36);
     add(&mut car, cover, Surface::Paint, Vec3::ONE);
     add(&mut car, airbox, Surface::Matte, black);
-    let [pod, inlet] = intake(sidepod, -0.62, 1.75, 44);
+    let [pod, inlet] = intake(detail, sidepod, -0.62, 1.75, 44);
     add_both(&mut car, pod, Surface::Paint, Vec3::ONE);
     add_both(&mut car, inlet, Surface::Matte, black);
     // The fin on the engine cover.
@@ -884,7 +930,7 @@ pub fn meshes() -> DetailedMeshes {
     ];
     add(&mut car, plate(&fin, 0.012, |_, _| 0.0), Surface::Paint, Vec3::ONE);
 
-    add(&mut car, floor(), Surface::Carbon, carbon);
+    add(&mut car, floor(detail), Surface::Carbon, carbon);
     for (x, front) in [(0.3, -1.0), (0.44, -0.97), (0.58, -0.9)] {
         // The fences that lead the air under the floor.
         let outline = [
@@ -901,27 +947,27 @@ pub fn meshes() -> DetailedMeshes {
         let strake = [[1.62, 0.05], [1.62, 0.09], [2.1, 0.23], [2.1, 0.07]];
         add_both(&mut car, plate(&strake, 0.01, |_, _| x), Surface::Carbon, carbon);
     }
-    front_wing(&mut car, carbon);
-    rear_wing(&mut car, carbon);
-    cockpit(&mut car, carbon);
-    suspension(&mut car, carbon);
+    front_wing(detail, &mut car, carbon);
+    rear_wing(detail, &mut car, carbon);
+    cockpit(detail, &mut car, carbon);
+    suspension(detail, &mut car, carbon);
 
     // The exhaust, the rear light's housing, the camera on the airbox, and the antenna.
     let pipe = [[0.036, 0.3], [0.036, 0.0], [0.045, -0.004], [0.05, 0.004], [0.05, 0.3]];
     let mut exhaust = Geometry::default();
     let back = (Vec3::new(0.0, 0.52, 1.985), Quat::from_rotation_x(-PI / 2.0), Vec3::ONE);
-    geometry::append(&mut exhaust, &lathe(&pipe, 0.7, true), back, Vec3::ONE);
+    geometry::append(&mut exhaust, &lathe(detail, &pipe, 0.7, true), back, Vec3::ONE);
     add(&mut car, exhaust, Surface::Metal, hex(0x8a7a6c, 1.0));
-    let housing = rounded_box(Vec3::new(0.0, 0.33, 2.0), Vec3::new(0.085, 0.045, 0.045));
+    let housing = rounded_box(detail, Vec3::new(0.0, 0.33, 2.0), Vec3::new(0.085, 0.045, 0.045));
     add(&mut car, housing, Surface::Matte, hex(0x101114, 1.0));
-    let camera = rounded_box(Vec3::new(0.0, 1.05, 0.62), Vec3::new(0.085, 0.017, 0.045));
+    let camera = rounded_box(detail, Vec3::new(0.0, 1.05, 0.62), Vec3::new(0.085, 0.017, 0.045));
     add(&mut car, camera, Surface::Carbon, carbon);
-    let foot = rounded_box(Vec3::new(0.0, 1.01, 0.62), Vec3::new(0.012, 0.04, 0.035));
+    let foot = rounded_box(detail, Vec3::new(0.0, 1.01, 0.62), Vec3::new(0.012, 0.04, 0.035));
     add(&mut car, foot, Surface::Carbon, carbon);
     let antenna = [Vec3::new(0.0, 0.5, -1.12), Vec3::new(0.0, 0.64, -1.09)];
-    add(&mut car, tube(&antenna, 0.004, 0.008, 6), Surface::Matte, hex(0x101114, 1.0));
+    add(&mut car, tube(detail, &antenna, 0.004, 0.008, 6), Surface::Matte, hex(0x101114, 1.0));
 
-    let wheel = wheel();
-    occlude(&mut car, &wheel);
+    let wheel = wheel(detail);
+    occlude(detail, &mut car, &wheel);
     DetailedMeshes { body: car, wheel }
 }

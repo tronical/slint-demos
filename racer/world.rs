@@ -1399,7 +1399,7 @@ impl World {
         let (mut paint, mut trim, mut wheels, mut shadows, mut beams) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let speed_share = |car: &Car| (car.speed / cars::TOP_SPEED).clamp(-1.0, 1.0);
-        for (car, &color) in frame.cars.iter().zip(frame.colors) {
+        for (number, (car, &color)) in frame.cars.iter().zip(frame.colors).enumerate() {
             let cover = frame.track.cover[car.index];
             let light = 1.0 - 0.55 * cover;
             // Leans out of turns, and dips its nose under braking.
@@ -1422,8 +1422,8 @@ impl World {
             let (lift, spot_y) = if high { (ROAD_Y, ROAD_Y) } else { (0.0, POOL_Y + 0.01) };
             let body = Mat4::from_rotation_translation(rotation, car.position + Vec3::Y * lift);
             if high {
-                // `car.wgsl` takes the daylight from the alpha.
-                let color = color.extend(light);
+                // `car.wgsl` takes the daylight and the car's number from the alpha.
+                let color = color.extend(light + 2.0 * number as f32);
                 paint.push(Instance { transform: body, color });
             } else {
                 paint.push(instance(body, color * light));

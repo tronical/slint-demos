@@ -33,11 +33,11 @@ struct CarVarying {
     // How much of its surroundings the point sees past the car itself.
     @location(5) open: f32,
     @location(6) @interpolate(flat) surface: i32,
-    // rgb: the team color; a: the daylight, less in tunnels, plus twice the wheel's blur in
-    // eighths.
+    // rgb: the team color; a: the daylight, less in tunnels, plus twice the car's number
+    // among the cars, or for a wheel, twice its blur in eighths.
     @location(7) @interpolate(flat) tint: vec4<f32>,
-    // xyz: the car's right side; w: its number among the cars.
-    @location(8) @interpolate(flat) right: vec4<f32>,
+    // The car's right side.
+    @location(8) @interpolate(flat) right: vec3<f32>,
 }
 
 @vertex
@@ -51,7 +51,6 @@ fn vs_car(
     @location(6) i2: vec4<f32>,
     @location(7) i3: vec4<f32>,
     @location(8) tint: vec4<f32>,
-    @builtin(instance_index) instance: u32,
 ) -> CarVarying {
     let q = i0.xyz * p.x + i1.xyz * p.y + i2.xyz * p.z + i3.xyz;
     let model = object.model;
@@ -69,7 +68,7 @@ fn vs_car(
     out.open = uv.x;
     out.surface = i32(uv.y + 0.5);
     out.tint = tint;
-    out.right = vec4<f32>(normalize(i0.xyz), f32(instance));
+    out.right = normalize(i0.xyz);
     return out;
 }
 
@@ -196,8 +195,9 @@ fn fs_car(in: CarVarying) -> @location(0) vec4<f32> {
     let bend = min(0.5 * (dot(bend_x, bend_x) + dot(bend_y, bend_y)), 0.18);
 
     let team = in.tint.rgb;
-    let blur = floor(in.tint.a / 2.0) / 8.0;
-    let light_share = in.tint.a - blur * 16.0;
+    let extra = floor(in.tint.a / 2.0);
+    let light_share = in.tint.a - extra * 2.0;
+    let blur = extra / 8.0;
     // From 1 in the open to 0 in a tunnel, see `place_cars` in `world.rs`.
     let daylight = clamp((light_share - 0.45) / 0.55, 0.0, 1.0);
     let place_normal = normalize(in.place_normal);
@@ -223,7 +223,7 @@ fn fs_car(in: CarVarying) -> @location(0) vec4<f32> {
     var decal_size = vec2<f32>(1.0);
     var decal_x = vec2<f32>(0.0);
     var decal_y = vec2<f32>(0.0);
-    let number_middle = vec2<f32>(100.0 + 200.0 * in.right.w, 240.0);
+    let number_middle = vec2<f32>(100.0 + 200.0 * extra, 240.0);
 
     if surface == PAINT || surface == WING {
         surface = PAINT;
@@ -425,7 +425,7 @@ fn fs_car(in: CarVarying) -> @location(0) vec4<f32> {
     let coat_alpha = clamp(sqrt(0.0009 + bend), 0.03, 1.0);
     let coat_fresnel = 0.05 + 0.95 * grazing;
 
-    let along = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), in.right.xyz));
+    let along = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), in.right));
     let on_wheel = in.surface == RUBBER || in.surface == COVER;
     // On a wheel, the place's height is relative to the axle.
     let height = select(p.y, 0.36 + normal.y * 0.3, on_wheel);
